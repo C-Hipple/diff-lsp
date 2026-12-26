@@ -14,6 +14,7 @@ use expanduser::expanduser;
 use log::{debug, info, warn};
 use std::collections::HashMap;
 use std::fs::canonicalize;
+use std::future::Future;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -31,6 +32,8 @@ use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tower_lsp::lsp_types::request::{GotoTypeDefinitionParams, GotoTypeDefinitionResponse};
 use tower_lsp::lsp_types::*;
+
+use crate::documents::{read_source, DocumentEvent, OpenDocuments};
 
 const HEADER_CONTENT_LENGTH: &str = "content-length";
 const HEADER_CONTENT_TYPE: &str = "content-type";
@@ -161,6 +164,8 @@ pub struct ClientForBackendServer {
     path: Option<PathBuf>,
     process_id: Option<u32>,
     shared: Arc<Shared>,
+    /// The source files open in this process.
+    documents: Mutex<OpenDocuments>,
     // Held so the child is killed when the client is dropped.
     _child: Option<Child>,
 }
@@ -233,6 +238,7 @@ impl ClientForBackendServer {
             path: None,
             process_id: None,
             shared,
+            documents: Mutex::new(OpenDocuments::default()),
             _child: None,
         }
     }
@@ -368,9 +374,24 @@ impl ClientForBackendServer {
         self.shared.write_value(&msg).await
     }
 
-    pub async fn did_open(&self, params: &DidOpenTextDocumentParams) {
-        if let Err(e) = self.notify("textDocument/didOpen", params).await {
-            warn!("[{}] failed to send didOpen: {}", self.lsp_command, e);
+    /// Opens, updates and closes source files in the backend so that it has
+    /// exactly the `wanted` ones open, with their current text on disk.
+    ///
+    /// Concurrent calls run one at a time, and `wanted` is only evaluated when
+    /// its turn comes, so the last one always acts on the latest state.
+    pub async fn sync_documents(&self, wanted: impl Future<Output = Vec<Url>>) {
+        let mut documents = self.documents.lock().await;
+        for event in documents.reconcile(&wanted.await, read_source) {
+            let sent = match &event {
+                DocumentEvent::Open(p) => self.notify("textDocument/didOpen", p).await,
+                DocumentEvent::Change(p) => self.notify("textDocument/didChange", p).await,
+                DocumentEvent::Save(p) => self.notify("textDocument/didSave", p).await,
+                DocumentEvent::Close(p) => self.notify("textDocument/didClose", p).await,
+            };
+            if let Err(e) = sent {
+                warn!("[{}] failed to update open files: {}", self.lsp_command, e);
+                return;
+            }
         }
     }
 

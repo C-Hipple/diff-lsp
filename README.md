@@ -54,6 +54,10 @@ Each message is prefixed with the source file and line (`config.go:22: ...`) sin
 
 Diagnostics are delivered as the backends publish them (e.g. right after rust-analyzer finishes `cargo check`), and re-sent when a diff buffer is opened or refreshed.
 
+## Source file changes
+
+Backends are told about the source files in your open diff buffers. When a diff buffer is opened again, or on the `refresh` command, files that changed on disk since (e.g. the worktree got new commits) are sent to them again and reported as saved, which also re-runs checks such as `cargo check`. A file is closed in its backend once no open diff buffer shows it.
+
 ## Diff locations (staying in the review)
 
 For **Find References**, **Jump Definition** and **Jump to type definition**, backend LSPs return locations in real source files.  When a returned location falls on a line that is visible in the diff (an added or unmodified line of a hunk for that file), diff-lsp also returns the matching location *inside the diff buffer* (the diff buffer's own URI, the diff line, and the column shifted past the `+`/`-`/space marker, using the same marker width as the request mapping — 2 columns for code-review-server buffers).  This lets "find references" during a code review jump around the review instead of opening files.

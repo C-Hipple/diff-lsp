@@ -491,7 +491,49 @@ impl DiffLsp {
         });
     }
 
-    async fn refresh_file(&self, uri: &Url) -> Option<Arc<ParsedDiff>> {
+    /// The source files of one type in any of the open diff buffers.
+    async fn source_files(&self, file_type: SupportedFileType) -> Vec<Url> {
+        let diffs: Vec<_> = self.diff_map.lock().await.values().cloned().collect();
+        diffs
+            .iter()
+            .flat_map(|diff| &diff.filenames)
+            .unique()
+            .filter(|f| SupportedFileType::from_filename(f.to_string()) == Some(file_type))
+            .filter_map(|f| uri_from_relative_filename(self.root.clone(), f))
+            .collect()
+    }
+
+    /// Tells the running backends about source files that were added to or
+    /// dropped from the open diff buffers, or changed on disk.
+    async fn sync_documents(&self) {
+        for (file_type, backend) in self.all_backends().await {
+            backend.sync_documents(self.source_files(file_type)).await;
+        }
+    }
+
+    /// `sync_documents`, then starts the backends `diffs` need that aren't
+    /// running yet; those can be slow, so the running ones go first.
+    async fn sync_and_start_backends(&self, diffs: &[Arc<ParsedDiff>]) {
+        self.sync_documents().await;
+        let file_types: Vec<_> = diffs
+            .iter()
+            .flat_map(|diff| &diff.filenames)
+            .filter_map(|f| SupportedFileType::from_filename(f.clone()))
+            .unique()
+            .collect();
+        for file_type in file_types {
+            if self.get_backend(file_type).await.is_some() {
+                continue;
+            }
+            if let Some(backend) = self.ensure_backend(file_type).await {
+                backend.sync_documents(self.source_files(file_type)).await;
+            }
+        }
+    }
+
+    /// Re-reads and parses a diff buffer.  With `only_if_open`, a buffer that
+    /// was closed in the meantime stays closed.
+    async fn refresh_file(&self, uri: &Url, only_if_open: bool) -> Option<Arc<ParsedDiff>> {
         let real_path = uri.path();
         debug!("Calling refresh_file for the real path: {:?}", real_path);
 
@@ -508,6 +550,8 @@ impl DiffLsp {
 
             if let Some(diff_before) = diff_map.get(uri) {
                 debug!("Diff before len: {:?}", diff_before.lines_map.len());
+            } else if only_if_open {
+                return None;
             }
             debug!("Diff new len: {:?}", diff.lines_map.len());
 
@@ -611,12 +655,14 @@ impl LanguageServer for DiffLsp {
                 let diff_map = self.diff_map.lock().await;
                 diff_map.keys().cloned().collect::<Vec<_>>()
             };
+            let mut diffs = vec![];
             for key in keys {
                 info!("Starting refresh of {:?}", key);
-                self.refresh_file(&key).await;
+                diffs.extend(self.refresh_file(&key, true).await);
                 self.publish_diagnostics_for(&key).await;
                 info!("Finished refresh of {:?}", key);
             }
+            self.sync_and_start_backends(&diffs).await;
             fetch_origin_nonblocking(&self.root);
             Ok(None)
         } else if params.command == "fetch" {
@@ -655,40 +701,8 @@ impl LanguageServer for DiffLsp {
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
-        if let Some(diff) = self.refresh_file(&params.text_document.uri).await {
-            let filtered_files: Vec<String> = diff.filenames.clone().into_iter().unique().collect();
-            for filename in filtered_files {
-                let Some(filetype) = SupportedFileType::from_filename(filename.clone()) else {
-                    continue;
-                };
-                let Some(file_uri) = uri_from_relative_filename(self.root.clone(), &filename)
-                else {
-                    continue;
-                };
-
-                if let Some(backend) = self.ensure_backend(filetype).await {
-                    let mut these_params = params.clone();
-                    // Here we need to break the LSP contract and use the originator's didOpen URI to read the contents of the file.
-                    these_params.text_document.uri = file_uri;
-
-                    let full_path = these_params
-                        .text_document
-                        .uri
-                        .as_str()
-                        .replace("file://", "");
-                    info!("Opening filename: {:?}", full_path);
-                    let text_result = fs::read_to_string(&full_path);
-                    match text_result {
-                        Ok(text) => {
-                            these_params.text_document.text = text;
-                            backend.did_open(&these_params).await;
-                        }
-                        Err(_) => {
-                            info!("Skipping opening file {:?}", full_path);
-                        }
-                    }
-                }
-            }
+        if let Some(diff) = self.refresh_file(&params.text_document.uri, false).await {
+            self.sync_and_start_backends(&[diff]).await;
         }
         self.publish_diagnostics_for(&params.text_document.uri)
             .await;
@@ -701,7 +715,12 @@ impl LanguageServer for DiffLsp {
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
         info!("Calling did_close {:?}", params);
-        self.refresh_file(&params.text_document.uri).await;
+        let uri = params.text_document.uri;
+        let was_open = self.diff_map.lock().await.remove(&uri).is_some();
+        if was_open && self.diagnostics_mode() != DiagnosticsMode::Off {
+            self.client.publish_diagnostics(uri, vec![], None).await;
+        }
+        self.sync_documents().await;
     }
 
     async fn references(&self, params: ReferenceParams) -> LspResult<Option<Vec<Location>>> {
