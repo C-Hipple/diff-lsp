@@ -30,7 +30,10 @@ use tokio::io::{
 };
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
-use tower_lsp::lsp_types::request::{GotoTypeDefinitionParams, GotoTypeDefinitionResponse};
+use tower_lsp::lsp_types::request::{
+    GotoImplementationParams, GotoImplementationResponse, GotoTypeDefinitionParams,
+    GotoTypeDefinitionResponse,
+};
 use tower_lsp::lsp_types::*;
 
 use crate::backend_config::{configuration_result, split_args};
@@ -417,19 +420,22 @@ impl ClientForBackendServer {
             root_uri,
             initialization_options: self.initialization_options.clone(),
             capabilities: ClientCapabilities {
-                // Only offered when there's something to answer with.
-                workspace: self
-                    .shared
-                    .settings
-                    .get()
-                    .map(|_| WorkspaceClientCapabilities {
-                        configuration: Some(true),
-                        did_change_configuration: Some(Default::default()),
-                        ..Default::default()
-                    }),
+                workspace: Some(WorkspaceClientCapabilities {
+                    symbol: Some(WorkspaceSymbolClientCapabilities::default()),
+                    // Only offered when there's something to answer with.
+                    configuration: self.shared.settings.get().map(|_| true),
+                    did_change_configuration: self
+                        .shared
+                        .settings
+                        .get()
+                        .map(|_| Default::default()),
+                    ..Default::default()
+                }),
                 text_document: Some(TextDocumentClientCapabilities {
                     hover: Some(editor.hover_capabilities()),
                     references: None,
+                    implementation: Some(GotoCapability::default()),
+                    call_hierarchy: Some(CallHierarchyClientCapabilities::default()),
                     document_symbol: Some(DocumentSymbolClientCapabilities {
                         hierarchical_document_symbol_support: Some(true),
                         ..Default::default()
@@ -626,6 +632,50 @@ impl ClientForBackendServer {
         debug!("Doing document symbol with the params: {:?}", params);
         self.typed_request("textDocument/documentSymbol", params)
             .await
+    }
+
+    pub async fn goto_implementation(
+        &self,
+        params: &GotoImplementationParams,
+    ) -> Result<Option<GotoImplementationResponse>> {
+        debug!("Doing goto implementation with the params: {:?}", params);
+        self.typed_request("textDocument/implementation", params)
+            .await
+    }
+
+    pub async fn prepare_call_hierarchy(
+        &self,
+        params: &CallHierarchyPrepareParams,
+    ) -> Result<Option<Vec<CallHierarchyItem>>> {
+        debug!("Doing prepare call hierarchy with the params: {:?}", params);
+        self.typed_request("textDocument/prepareCallHierarchy", params)
+            .await
+    }
+
+    pub async fn incoming_calls(
+        &self,
+        params: &CallHierarchyIncomingCallsParams,
+    ) -> Result<Option<Vec<CallHierarchyIncomingCall>>> {
+        debug!("Doing incoming calls with the params: {:?}", params);
+        self.typed_request("callHierarchy/incomingCalls", params)
+            .await
+    }
+
+    pub async fn outgoing_calls(
+        &self,
+        params: &CallHierarchyOutgoingCallsParams,
+    ) -> Result<Option<Vec<CallHierarchyOutgoingCall>>> {
+        debug!("Doing outgoing calls with the params: {:?}", params);
+        self.typed_request("callHierarchy/outgoingCalls", params)
+            .await
+    }
+
+    pub async fn workspace_symbol(
+        &self,
+        params: &WorkspaceSymbolParams,
+    ) -> Result<Option<Vec<SymbolInformation>>> {
+        debug!("Doing workspace symbol with the params: {:?}", params);
+        self.typed_request("workspace/symbol", params).await
     }
 
     /// Messages are now read continuously by the reader task; this just reports state.

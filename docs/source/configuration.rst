@@ -85,7 +85,7 @@ This is particularly useful for monorepos or projects where the LSP should be sc
 Diff Locations
 --------------
 
-For references, goto-definition and goto-type-definition, backend LSPs return locations in real
+For references, goto-definition, goto-type-definition and goto-implementation, backend LSPs return locations in real
 source files. When such a location falls on a source line that is visible in the diff buffer (an
 added or unmodified line of a hunk for that file), ``diff-lsp`` additionally returns the matching
 location inside the diff buffer, so navigation during a code review can stay in the review.

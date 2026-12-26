@@ -61,6 +61,17 @@ impl ProjectRoot {
             .unwrap_or(uri)
     }
 
+    /// Undoes [`Self::editor_uri`], for URIs the editor sends back.
+    pub fn to_backend_uri(&self, uri: Url) -> Url {
+        uri.to_file_path()
+            .ok()
+            .and_then(|path| {
+                let rel = path.strip_prefix(&self.given).ok()?;
+                Url::from_file_path(Path::new(&self.backend).join(rel)).ok()
+            })
+            .unwrap_or(uri)
+    }
+
     fn editor_path(&self, uri: &Url) -> Option<PathBuf> {
         let given = Path::new(&self.given);
         if given == Path::new(&self.backend)
