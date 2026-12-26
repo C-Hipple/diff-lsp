@@ -12,6 +12,10 @@ Allows your editor to use the following lsp capabilities in diffs
 - Jump Definition
 - Find References
 - Jump to type definition
+- Jump to implementation
+- Call hierarchy (incoming and outgoing calls)
+- Workspace symbols, from all running backends
+- Folding by file and by hunk
 - Document symbols (imenu, breadcrumb / headerline)
 - Diagnostics: errors/warnings from your backend LSPs shown on the diff lines (see below).
 
@@ -56,7 +60,7 @@ Diagnostics are delivered as the backends publish them (e.g. right after rust-an
 
 ## Diff locations (staying in the review)
 
-For **Find References**, **Jump Definition** and **Jump to type definition**, backend LSPs return locations in real source files.  When a returned location falls on a line that is visible in the diff (an added or unmodified line of a hunk for that file), diff-lsp also returns the matching location *inside the diff buffer* (the diff buffer's own URI, the diff line, and the column shifted past the `+`/`-`/space marker, using the same marker width as the request mapping — 2 columns for code-review-server buffers).  This lets "find references" during a code review jump around the review instead of opening files.
+For **Find References**, **Jump Definition**, **Jump to type definition** and **Jump to implementation**, backend LSPs return locations in real source files.  When a returned location falls on a line that is visible in the diff (an added or unmodified line of a hunk for that file), diff-lsp also returns the matching location *inside the diff buffer* (the diff buffer's own URI, the diff line, and the column shifted past the `+`/`-`/space marker, using the same marker width as the request mapping — 2 columns for code-review-server buffers).  This lets "find references" during a code review jump around the review instead of opening files.
 
 Configure it with `initializationOptions` from your editor:
 
@@ -72,13 +76,15 @@ Configure it with `initializationOptions` from your editor:
 
 Locations outside the project root (std lib, dependencies) and lines that are not shown in the diff (including removed lines) are returned as plain source locations.
 
+Call hierarchy items and workspace symbols always point at the source files, whatever this is set to.
+
 ## Backend startup
 
 Backend LSPs are started for the languages found in the initialization file. If a later diff contains a new language, its backend is started on demand when the buffer is opened; no restart needed.
 
 If a backend binary is missing (e.g. `pylsp` isn't installed) or fails to initialize, diff-lsp keeps running without it and shows a warning such as `pylsp not found; Python features disabled`. It doesn't retry that backend for the rest of the session.
 
-Hover, definition, type definition and references return an empty result (not an error) on lines that don't map to source, like headers, comments and blank lines.
+Hover, definition, type definition, implementation, call hierarchy and references return an empty result (not an error) on lines that don't map to source, like headers, comments and blank lines.
 
 ## Initialization file
 

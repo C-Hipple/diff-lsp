@@ -4,13 +4,16 @@ use url::Url;
 
 use strum_macros::EnumIter;
 
+pub mod call_hierarchy;
 pub mod client;
 pub mod diagnostics;
+pub mod folding;
 pub mod parsers;
 pub mod reverse_map;
 pub mod server;
 pub mod symbols;
 pub mod utils;
+pub mod workspace_symbols;
 
 #[derive(Debug, Hash, PartialEq, std::cmp::Eq, Copy, Clone, EnumIter)]
 pub enum SupportedFileType {

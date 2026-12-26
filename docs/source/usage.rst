@@ -14,10 +14,14 @@ Features
 - **Definition**: Jump to the source code of a symbol.
 - **References**: Find all usages of a symbol.
 - **Type Definition**: Jump to the definition of a symbol's type.
+- **Implementation**: Jump to the implementations of an interface, trait or method.
+- **Call Hierarchy**: Browse incoming and outgoing calls.
+- **Workspace Symbols**: Search the symbols of every running backend.
+- **Folding**: Fold a diff buffer by file and by hunk; review comments fold with their hunk.
 - **Document Symbols**: ``imenu`` and breadcrumb / headerline support for diff buffers.
 - **Diagnostics**: Errors and warnings from the backend LSPs, shown on the matching diff lines.
 
-When a result of References, Definition or Type Definition lands on a line shown in the diff, the
+When a result of References, Definition, Type Definition or Implementation lands on a line shown in the diff, the
 matching diff-buffer location is returned too. See :doc:`configuration` (Diff Locations).
 
 Document Symbols
