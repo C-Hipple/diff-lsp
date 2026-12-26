@@ -75,13 +75,18 @@ impl DiagnosticsMode {
 }
 
 /// Normalizes a file URI so that e.g. `file:///repo//src/a.rs` (from joining a root with a
-/// trailing slash) and `file:///repo/src/a.rs` (as echoed by a backend) compare equal.
+/// trailing slash) and `file:///repo/src/a.rs` (as echoed by a backend) compare equal, as do
+/// `a%2Bb.rs` and `a+b.rs`: which characters get escaped differs between backends.
 pub fn normalize_uri_key(uri: &Url) -> String {
     if uri.scheme() != "file" {
         return uri.as_str().to_string();
     }
+    let path = match uri.to_file_path() {
+        Ok(path) => path.to_string_lossy().into_owned(),
+        Err(()) => uri.path().to_string(),
+    };
     let mut parts: Vec<&str> = vec![];
-    for seg in uri.path().split('/') {
+    for seg in path.split('/') {
         match seg {
             "" | "." => {}
             ".." => {

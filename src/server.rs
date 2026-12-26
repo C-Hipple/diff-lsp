@@ -24,6 +24,8 @@ use crate::diagnostics::{
     map_diagnostics_for_diff, publish_diagnostics_from_notification, DiagnosticsMode,
     DiagnosticsStore,
 };
+use crate::parsers::file_header::{diff_git_filename, status_filename};
+use crate::project_root::ProjectRoot;
 use crate::reverse_map::{DiffLocationMapper, DiffLocationsMode, ReverseIndex};
 use crate::symbols;
 use crate::utils::{fetch_origin_nonblocking, get_unique_elements};
@@ -127,21 +129,14 @@ pub fn read_initialization_params_from_tempfile(
             }
             if let Some(caps) = FILE_RE.captures(line) {
                 trace!("caps: {:?}", caps.len());
-                let filename = caps.get(2).unwrap().as_str().to_string();
+                let filename = status_filename(&caps[1], &caps[2]);
                 if let Some(file_type) = SupportedFileType::from_filename(filename) {
                     file_types.push(file_type);
                 }
             } else if let Some(caps) = DIFF_GIT_RE.captures(line) {
-                // Handle diff --git a/foo.rs b/foo.rs
-                // We want the last one, and strip b/
-                let files_part = caps.get(1).unwrap().as_str();
-                let last_file = files_part.split_whitespace().last().unwrap_or("");
-                let filename = if last_file.starts_with("b/") || last_file.starts_with("a/") {
-                    last_file[2..].to_string()
-                } else {
-                    last_file.to_string()
-                };
-                if let Some(file_type) = SupportedFileType::from_filename(filename) {
+                if let Some(file_type) =
+                    SupportedFileType::from_filename(diff_git_filename(&caps[1]))
+                {
                     file_types.push(file_type);
                 }
             }
@@ -172,6 +167,8 @@ pub struct DiffLsp {
     command_override: Option<(String, Option<String>)>,
     pub diff_map: Arc<Mutex<HashMap<Url, Arc<ParsedDiff>>>>,
     pub root: String, // The project root, without a trailing slash.  ~/diff-lsp for example
+    /// Translates between `root` and the symlink-free root the backends use.
+    project_root: ProjectRoot,
     /// How backend locations are mapped back into the diff buffer (initializationOptions.diffLocations).
     pub diff_locations_mode: std::sync::Mutex<DiffLocationsMode>,
     /// Latest backend diagnostics per source file.
@@ -233,6 +230,7 @@ impl DiffLsp {
             startup_lock: Mutex::new(()),
             command_override: None,
             diff_map: Arc::new(Mutex::new(HashMap::new())),
+            project_root: ProjectRoot::new(&root),
             root,
             diff_locations_mode: std::sync::Mutex::new(DiffLocationsMode::default()),
             diagnostics: Arc::new(Mutex::new(DiagnosticsStore::new())),
@@ -391,7 +389,7 @@ impl DiffLsp {
             info!("No running backend for {:?}", source_map.file_type);
             return None;
         };
-        let uri = uri_from_relative_filename(self.root.clone(), &source_map.file_name)?;
+        let uri = self.project_root.backend_uri(&source_map.file_name)?;
         let mapped = TextDocumentPositionParams {
             text_document: TextDocumentIdentifier { uri },
             // The source map's lines are 1-indexed; the client's column
@@ -411,7 +409,8 @@ impl DiffLsp {
         diff_uri: &Url,
         locs: Option<Vec<Location>>,
     ) -> Option<Vec<Location>> {
-        let (locs, mode) = (locs?, self.diff_locations_mode());
+        let locs = self.project_root.editor_locations(locs?);
+        let mode = self.diff_locations_mode();
         let Some(diff) = self.get_diff(diff_uri).await else {
             return Some(locs);
         };
@@ -430,7 +429,8 @@ impl DiffLsp {
         diff_uri: &Url,
         resp: Option<GotoDefinitionResponse>,
     ) -> Option<GotoDefinitionResponse> {
-        let (resp, mode) = (resp?, self.diff_locations_mode());
+        let resp = self.project_root.editor_definition(resp?);
+        let mode = self.diff_locations_mode();
         let Some(diff) = self.get_diff(diff_uri).await else {
             return Some(resp);
         };
@@ -471,12 +471,13 @@ impl DiffLsp {
         let diff_map = self.diff_map.clone();
         let store = self.diagnostics.clone();
         let mode = self.diagnostics_mode.clone();
-        let root = self.root.clone();
+        let project_root = self.project_root.clone();
         tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
                 let Some(params) = publish_diagnostics_from_notification(&msg) else {
                     continue;
                 };
+                let params = project_root.editor_diagnostics(params);
                 debug!(
                     "Backend published {} diagnostics for {}",
                     params.diagnostics.len(),
@@ -486,16 +487,26 @@ impl DiffLsp {
                     continue;
                 }
                 let mode = mode.read().map(|m| *m).unwrap_or_default();
-                publish_diff_diagnostics(&client, &diff_map, &store, mode, &root, None).await;
+                publish_diff_diagnostics(
+                    &client,
+                    &diff_map,
+                    &store,
+                    mode,
+                    project_root.given(),
+                    None,
+                )
+                .await;
             }
         });
     }
 
     async fn refresh_file(&self, uri: &Url) -> Option<Arc<ParsedDiff>> {
-        let real_path = uri.path();
+        let real_path = uri
+            .to_file_path()
+            .unwrap_or_else(|_| PathBuf::from(uri.path()));
         debug!("Calling refresh_file for the real path: {:?}", real_path);
 
-        let contents = match fs::read_to_string(real_path) {
+        let contents = match fs::read_to_string(&real_path) {
             Ok(contents) => contents,
             Err(e) => {
                 warn!("Unable to read diff buffer file {:?}: {}", real_path, e);
@@ -661,8 +672,7 @@ impl LanguageServer for DiffLsp {
                 let Some(filetype) = SupportedFileType::from_filename(filename.clone()) else {
                     continue;
                 };
-                let Some(file_uri) = uri_from_relative_filename(self.root.clone(), &filename)
-                else {
+                let Some(file_uri) = self.project_root.backend_uri(&filename) else {
                     continue;
                 };
 
@@ -671,11 +681,9 @@ impl LanguageServer for DiffLsp {
                     // Here we need to break the LSP contract and use the originator's didOpen URI to read the contents of the file.
                     these_params.text_document.uri = file_uri;
 
-                    let full_path = these_params
-                        .text_document
-                        .uri
-                        .as_str()
-                        .replace("file://", "");
+                    let Ok(full_path) = these_params.text_document.uri.to_file_path() else {
+                        continue;
+                    };
                     info!("Opening filename: {:?}", full_path);
                     let text_result = fs::read_to_string(&full_path);
                     match text_result {
@@ -798,7 +806,7 @@ impl LanguageServer for DiffLsp {
             let Some(backend) = self.get_backend(file_type).await else {
                 continue;
             };
-            let Some(uri) = uri_from_relative_filename(self.root.clone(), filename) else {
+            let Some(uri) = self.project_root.backend_uri(filename) else {
                 continue;
             };
             let mapped_params = DocumentSymbolParams {
