@@ -127,24 +127,6 @@ pub async fn shutdown_backends(backends: &RwLock<BackendsMap>) {
     while tasks.join_next().await.is_some() {}
 }
 
-/// The `languageId` for a source file that diff-lsp opens by itself.
-pub fn language_id(file_type: SupportedFileType, filename: &str) -> &'static str {
-    match file_type {
-        SupportedFileType::Rust => "rust",
-        SupportedFileType::Go => "go",
-        SupportedFileType::Python => "python",
-        SupportedFileType::TypeScript if filename.ends_with(".tsx") => "typescriptreact",
-        SupportedFileType::TypeScript => "typescript",
-        SupportedFileType::JavaScript if filename.ends_with(".jsx") => "javascriptreact",
-        SupportedFileType::JavaScript => "javascript",
-        SupportedFileType::C => "c",
-        SupportedFileType::Cpp => "cpp",
-        SupportedFileType::Java => "java",
-        SupportedFileType::Ruby => "ruby",
-        SupportedFileType::Haskell => "haskell",
-    }
-}
-
 /// Set once the editor sent `exit` or closed stdin.
 ///
 /// tower-lsp only stops serving at the end of stdin, so after `exit` it would
