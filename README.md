@@ -80,6 +80,15 @@ If a backend binary is missing (e.g. `pylsp` isn't installed) or fails to initia
 
 Hover, definition, type definition and references return an empty result (not an error) on lines that don't map to source, like headers, comments and blank lines.
 
+## Git fetch
+
+diff-lsp runs `git fetch origin` in the background, which updates your remote-tracking branches (never your checkout) and needs network access to `origin`:
+
+- once at startup, in `Root:`. Turn this off with `initializationOptions`: `{"fetchOnStartup": false}` (default `true`).
+- on the `refresh` command (`workspace/executeCommand`), after re-reading the open diff buffers, and on the `fetch` command, which waits for it to finish. The option doesn't affect these. They run in the worktree if there is one, otherwise in `Root:`.
+
+A failed fetch doesn't affect anything else.
+
 ## Initialization file
 
 diff-lsp reads its context (`Root:`, optional `Worktree:`, and the diff) from an initialization file. It looks for one in this order:

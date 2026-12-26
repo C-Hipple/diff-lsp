@@ -3,7 +3,6 @@
 
 use std::fs;
 
-use diff_lsp::diagnostics;
 use diff_lsp::parsers::utils::{InputLineNumber, LineType, Parsable, ParsedDiff};
 use diff_lsp::reverse_map;
 use diff_lsp::server::read_initialization_params_from_tempfile;
@@ -149,11 +148,13 @@ fn blank_lines_between_review_hunks_do_not_map() {
     let locations = reverse_map::ReverseIndex::from_diff(&diff);
     assert_eq!(locations.lookup("README.md", 39), Some(InputLineNumber(46)));
     assert_eq!(locations.lookup("README.md", 40), None);
-    // Every reverse index agrees on what's visible.
-    assert_eq!(
-        locations.len(),
-        diagnostics::ReverseIndex::build(&diff).len()
-    );
+    // Every added or unmodified line is indexed, and nothing else.
+    let visible = diff
+        .lines_map
+        .values()
+        .filter(|(_, line)| line.line_type != LineType::Removed)
+        .count();
+    assert_eq!(locations.len(), visible);
 }
 
 #[test]

@@ -10,8 +10,8 @@ use tower_lsp::{LspService, Server};
 
 use diff_lsp::server::{create_backends_map, read_initialization_params_from_tempfile, DiffLsp};
 use diff_lsp::utils::{
-    fetch_origin_nonblocking, get_most_recent_file_in_dirs, init_file_scan_dirs, init_file_source,
-    InitFileSource, INIT_FILE_ENV_VAR, INIT_FILE_PREFIX,
+    get_most_recent_file_in_dirs, init_file_scan_dirs, init_file_source, InitFileSource,
+    INIT_FILE_ENV_VAR, INIT_FILE_PREFIX,
 };
 
 const LOG_FILE_PATH: &str = "~/.diff-lsp.log";
@@ -140,9 +140,6 @@ async fn main() {
         }
     };
 
-    // Best effort; failures are logged inside.
-    let _ = fetch_origin_nonblocking(&cwd);
-
     let mut backend_root = cwd.clone();
     if let Some(wt) = worktree {
         // The worktree header is usually an absolute path (the
@@ -172,7 +169,9 @@ async fn main() {
     let (backends, failures) = create_backends_map(langs, &backend_root);
     info!("Done create backends");
     let (diff_lsp_service, socket) = LspService::new(|client| {
-        DiffLsp::new(client, backends, backend_root.to_string()).with_backend_failures(failures)
+        DiffLsp::new(client, backends, backend_root.to_string())
+            .with_backend_failures(failures)
+            .with_startup_fetch(cwd)
     });
 
     info!("Starting server@{:?}", backend_root);

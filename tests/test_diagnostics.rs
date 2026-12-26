@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 
 use diff_lsp::diagnostics::*;
+use diff_lsp::line_index::{input_line_to_lsp_line, LineIndex};
 use diff_lsp::parsers::utils::{
     DiffHeader, DiffLine, InputLineNumber, LineType, Parsable, ParsedDiff, SourceLineNumber,
 };
@@ -205,34 +206,43 @@ fn prefix_width_comes_from_parsed_diff_marker_width() {
     assert_eq!(parse_fixture("go_diff.code_review").marker_width, 1);
 }
 
+fn lookup<'a>(
+    index: &'a LineIndex,
+    filename: &str,
+    source_line: SourceLineNumber,
+) -> Option<(InputLineNumber, &'a DiffLine)> {
+    let found = index.visible_line(filename, source_line)?;
+    Some((InputLineNumber(found.input_line), &found.diff_line))
+}
+
 #[test]
 fn reverse_index_code_review_server_fixture() {
     let diff = parse_fixture("go_diff.code_review_server");
-    let index = ReverseIndex::build(&diff);
+    let index = LineIndex::from_diff(&diff);
 
     // `@@ -33,6 +33,7 @@`: input line 43 `+ ReleaseCommandCheck: str` is source line 36.
-    let (input, line) = index.lookup("README.md", SourceLineNumber(36)).unwrap();
-    assert_eq!(*input, InputLineNumber(43));
+    let (input, line) = lookup(&index, "README.md", SourceLineNumber(36)).unwrap();
+    assert_eq!(input, InputLineNumber(43));
     assert_eq!(line.line_type, LineType::Added);
 
     // config.go source line 22: the removed lines 90..=100 also carry 22, but only the
     // added line 111 should be indexed.
-    let (input, line) = index.lookup("config.go", SourceLineNumber(22)).unwrap();
-    assert_eq!(*input, InputLineNumber(111));
+    let (input, line) = lookup(&index, "config.go", SourceLineNumber(22)).unwrap();
+    assert_eq!(input, InputLineNumber(111));
     assert_eq!(line.line_type, LineType::Added);
     assert_eq!(line.line, "+ \tWorkflowType        string");
 
     // config.go line 21 is the unmodified `type RawWorkflow struct {` at input 89.
-    let (input, line) = index.lookup("config.go", SourceLineNumber(21)).unwrap();
-    assert_eq!(*input, InputLineNumber(89));
+    let (input, line) = lookup(&index, "config.go", SourceLineNumber(21)).unwrap();
+    assert_eq!(input, InputLineNumber(89));
     assert_eq!(line.line_type, LineType::Unmodified);
 
     // The blank separator line after the first README hunk (input 47) would be source
     // line 40, which isn't part of the hunk (+33,7 => 33..=39).
-    assert!(index.lookup("README.md", SourceLineNumber(40)).is_none());
+    assert!(lookup(&index, "README.md", SourceLineNumber(40)).is_none());
     // ...but a real empty context line ("  ", input 46 => source 39) is kept.
     assert_eq!(
-        index.lookup("README.md", SourceLineNumber(39)).unwrap().0,
+        lookup(&index, "README.md", SourceLineNumber(39)).unwrap().0,
         InputLineNumber(46)
     );
 }
@@ -240,21 +250,21 @@ fn reverse_index_code_review_server_fixture() {
 #[test]
 fn reverse_index_magit_fixture() {
     let diff = parse_fixture("go_diff.magit_status");
-    let index = ReverseIndex::build(&diff);
+    let index = LineIndex::from_diff(&diff);
 
     // `@@ -11,9 +11,10 @@`: input 15 `+var logger *log.Logger` is source line 14.
-    let (input, line) = index.lookup("main.go", SourceLineNumber(14)).unwrap();
-    assert_eq!(*input, InputLineNumber(15));
+    let (input, line) = lookup(&index, "main.go", SourceLineNumber(14)).unwrap();
+    assert_eq!(input, InputLineNumber(15));
     assert_eq!(line.line_type, LineType::Added);
 
     // Input 14 is a genuinely empty context line in magit (whitespace stripped); keep it.
-    let (input, line) = index.lookup("main.go", SourceLineNumber(13)).unwrap();
-    assert_eq!(*input, InputLineNumber(14));
+    let (input, line) = lookup(&index, "main.go", SourceLineNumber(13)).unwrap();
+    assert_eq!(input, InputLineNumber(14));
     assert_eq!(line.line_type, LineType::Unmodified);
 
     // main.go source 38: removed `-\t\tlogger = log.New(f, "", 0)` (28) vs added (29).
     assert_eq!(
-        index.lookup("main.go", SourceLineNumber(38)).unwrap().0,
+        lookup(&index, "main.go", SourceLineNumber(38)).unwrap().0,
         InputLineNumber(29)
     );
 }

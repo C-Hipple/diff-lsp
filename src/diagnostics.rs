@@ -11,20 +11,15 @@
 //!
 //! # Line number conventions
 //!
-//! * Backend diagnostic ranges are 0-based (LSP).
-//! * [`SourceLineNumber`] is 1-based (taken from the hunk headers), so a backend diagnostic
-//!   on line `n` corresponds to `SourceLineNumber(n + 1)`.  This mirrors the request
-//!   handlers in `server.rs`, which subtract 1 from the source line before forwarding.
-//! * [`InputLineNumber`] keys of `ParsedDiff::lines_map` are looked up by the server using
-//!   the editor's `position.line` *directly* (see `DiffLsp::get_source_map`).  To keep
-//!   diagnostics consistent with hover/definition we use the inverse of that mapping:
-//!   `InputLineNumber(k)` is published on LSP line `k`.  See [`input_line_to_lsp_line`].
+//! See [`crate::line_index`].  A backend diagnostic on (0-based) line `n` corresponds to
+//! `SourceLineNumber(n + 1)`.
 
 use std::collections::HashMap;
 
 use serde_json::Value;
 use tower_lsp::lsp_types::{Diagnostic, Position, PublishDiagnosticsParams, Range, Url};
 
+use crate::line_index::{input_line_to_lsp_line, utf16_len, LineIndex};
 use crate::parsers::utils::{DiffLine, InputLineNumber, LineType, ParsedDiff, SourceLineNumber};
 
 /// Which diff lines should receive diagnostics.
@@ -131,66 +126,10 @@ impl DiagnosticsStore {
     }
 }
 
-/// Converts a diff-buffer input line number into the LSP line the editor uses for it.
-/// This is the inverse of `DiffLsp::get_source_map`, which uses `position.line` directly
-/// as the `lines_map` key.
-pub fn input_line_to_lsp_line(input_line: InputLineNumber) -> u32 {
-    input_line.0
-}
-
 /// Converts a 0-based backend (LSP) line to the 1-based [`SourceLineNumber`] used by the
 /// diff parsers.
 pub fn backend_line_to_source_line(line: u32) -> Option<SourceLineNumber> {
     line.checked_add(1).map(SourceLineNumber::new)
-}
-
-/// Reverse index: (relative file name, source line) -> diff buffer line.
-///
-/// Removed lines are skipped: they don't exist in the new file, and their
-/// `source_line_number` points at the neighbouring new-file line.
-#[derive(Debug, Default, Clone)]
-pub struct ReverseIndex {
-    map: HashMap<(String, u32), (InputLineNumber, DiffLine)>,
-}
-
-impl ReverseIndex {
-    pub fn build(diff: &ParsedDiff) -> Self {
-        let mut map: HashMap<(String, u32), (InputLineNumber, DiffLine)> = HashMap::new();
-        for (input_line, (filename, diff_line)) in diff.lines_map.iter() {
-            if diff_line.line_type == LineType::Removed {
-                continue;
-            }
-            let key = (filename.clone(), diff_line.source_line_number.0);
-            match map.get(&key) {
-                // If a line somehow shows up twice (overlapping hunks), use the first one.
-                Some((existing, _)) if existing <= input_line => {}
-                _ => {
-                    map.insert(key, (*input_line, diff_line.clone()));
-                }
-            }
-        }
-        ReverseIndex { map }
-    }
-
-    pub fn lookup(
-        &self,
-        filename: &str,
-        source_line: SourceLineNumber,
-    ) -> Option<&(InputLineNumber, DiffLine)> {
-        self.map.get(&(filename.to_string(), source_line.0))
-    }
-
-    pub fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
-    }
-}
-
-fn utf16_len(s: &str) -> u32 {
-    s.encode_utf16().count() as u32
 }
 
 /// Translates a single backend diagnostic onto a diff buffer line.
@@ -250,7 +189,7 @@ pub fn map_diagnostics_for_diff(
     if mode == DiagnosticsMode::Off || store.is_empty() {
         return vec![];
     }
-    let index = ReverseIndex::build(diff);
+    let index = LineIndex::from_diff(diff);
     let prefix_width = diff.marker_width;
 
     let mut filenames = diff.filenames.clone();
@@ -271,17 +210,17 @@ pub fn map_diagnostics_for_diff(
             let Some(source_line) = backend_line_to_source_line(diag.range.start.line) else {
                 continue;
             };
-            let Some((input_line, diff_line)) = index.lookup(&filename, source_line) else {
+            let Some(visible) = index.visible_line(&filename, source_line) else {
                 continue;
             };
-            if !mode.accepts(diff_line.line_type) {
+            if !mode.accepts(visible.diff_line.line_type) {
                 continue;
             }
             out.push(map_diagnostic(
                 diag,
                 &filename,
-                *input_line,
-                diff_line,
+                InputLineNumber(visible.input_line),
+                &visible.diff_line,
                 prefix_width,
             ));
         }

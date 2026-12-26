@@ -43,6 +43,9 @@ Initialization Options
 
    {"diagnostics": "visible"}
 
+* ``fetchOnStartup``: whether to run ``git fetch origin`` in the background at startup.
+  ``true`` (default) or ``false``. The ``refresh`` and ``fetch`` commands always fetch.
+
 Worktree Integration
 --------------------
 

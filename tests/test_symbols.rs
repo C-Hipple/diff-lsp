@@ -2,8 +2,9 @@
 use std::collections::HashMap;
 use std::fs;
 
+use diff_lsp::line_index::build_file_indexes;
 use diff_lsp::parsers::utils::{LineType, Parsable, ParsedDiff};
-use diff_lsp::symbols::{build_diff_symbols, build_file_indexes, translate_range};
+use diff_lsp::symbols::{build_diff_symbols, translate_range};
 use tower_lsp::lsp_types::{DocumentSymbol, DocumentSymbolResponse, Position, Range, SymbolKind};
 
 fn load(name: &str) -> ParsedDiff {
