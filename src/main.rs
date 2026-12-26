@@ -180,10 +180,11 @@ async fn main() {
     info!("Starting server@{:?}", backend_root);
 
     let backends = diff_lsp_service.inner().backends.clone();
+    let old_side = diff_lsp_service.inner().old_side.clone();
     let stop = StopSignal::default();
     let server = Server::new(stop.reader(stdin), stdout, socket);
     stop.run(server.serve(stop.service(diff_lsp_service))).await;
-    shutdown_backends(&backends).await;
+    tokio::join!(shutdown_backends(&backends), old_side.shutdown());
     info!("Goodbye world.");
     log::logger().flush();
     // Returning would wait for tokio's blocking read of stdin, which only ends

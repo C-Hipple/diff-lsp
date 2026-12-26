@@ -28,6 +28,7 @@ pub(crate) struct WalkedDiff {
     pub headers: HashMap<DiffHeader, String>,
     pub filenames: Vec<String>,
     pub lines_map: HashMap<InputLineNumber, (String, DiffLine)>,
+    pub old_lines: HashMap<InputLineNumber, SourceLineNumber>,
     pub total_lines: usize,
     pub sections: Vec<DiffSection>,
 }
@@ -98,6 +99,7 @@ pub(crate) fn walk_hunks(source: &str, flavor: &DiffFlavor) -> WalkedDiff {
     let mut building_hunk = false;
     let mut hunk_start: u32 = 0; // first source line of the current hunk
     let mut at_source_line: u32 = 0; // offset into the current hunk
+    let mut old_source_line: u32 = 0; // of the next removed/unmodified line
     let mut old_lines_left: u32 = 0; // of the lengths in the hunk's header
     let mut new_lines_left: u32 = 0;
     let mut in_review = false;
@@ -132,8 +134,9 @@ pub(crate) fn walk_hunks(source: &str, flavor: &DiffFlavor) -> WalkedDiff {
         if line.starts_with("@@") {
             trace!("({:?}) Parsing Header `{}`", line_num, line);
             match parse_header(line) {
-                Some((_, old_lines, new_start, new_lines)) => {
+                Some((old_start, old_lines, new_start, new_lines)) => {
                     building_hunk = true;
+                    old_source_line = old_start;
                     old_lines_left = old_lines;
                     new_lines_left = new_lines;
                     hunk_start = new_start;
@@ -194,6 +197,11 @@ pub(crate) fn walk_hunks(source: &str, flavor: &DiffFlavor) -> WalkedDiff {
             }
             if matches!(line_type, LineType::Removed | LineType::Unmodified) {
                 old_lines_left = old_lines_left.saturating_sub(1);
+                diff.old_lines.insert(
+                    InputLineNumber::new(line_num),
+                    SourceLineNumber(old_source_line),
+                );
+                old_source_line = old_source_line.saturating_add(1);
             }
             let source_line_number = SourceLineNumber(hunk_start.saturating_add(at_source_line));
             trace!(

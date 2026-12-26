@@ -144,6 +144,8 @@ pub enum DiffHeader {
     Push,
     Draft,
     State,
+    /// `<base> ... <head>` branch names of a code review.
+    Refs,
 }
 
 pub trait Parsable {
@@ -197,6 +199,9 @@ pub struct ParsedDiff {
     pub filenames: Vec<String>, // relative path, i.e. /src/client.rs
     // maps the line of the actual source file (after teh diff was applied to FileName, DiffLine tuple)
     pub lines_map: HashMap<InputLineNumber, (String, DiffLine)>,
+    /// Line numbers in the old version of the file, for the removed and
+    /// unmodified lines in `lines_map`.
+    pub old_lines: HashMap<InputLineNumber, SourceLineNumber>,
     pub parsed_at: DateTime<Utc>, // used for debugging my server
     pub total_lines: usize,       // temp deubgger
     /// Columns before the source text on each diff line; see

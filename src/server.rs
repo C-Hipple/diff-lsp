@@ -34,6 +34,7 @@ use crate::diagnostics::{
 use crate::folding;
 use crate::hover::map_hover_range;
 use crate::lifecycle::BackendExits;
+use crate::old_side::{OldSide, OldSideQuery, RemovedLinesMode};
 use crate::parsers::file_header::{diff_git_filename, status_filename};
 use crate::project_root::ProjectRoot;
 use crate::reverse_map::{DiffLocationMapper, DiffLocationsMode, ReverseIndex};
@@ -226,6 +227,8 @@ pub struct DiffLsp {
     notification_tx: tokio::sync::mpsc::UnboundedSender<BackendEvent>,
     /// Taken in `initialized`, when the diagnostics task starts.
     notification_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<BackendEvent>>>,
+    /// Answers requests on removed lines (initializationOptions.removedLines).
+    pub old_side: Arc<OldSide>,
 }
 
 /// Maps the stored backend diagnostics onto each diff buffer (all of them, or
@@ -282,6 +285,7 @@ impl DiffLsp {
         }
         let backends = Arc::new(RwLock::new(backends));
         let failed_backends = Arc::new(Mutex::new(HashSet::new()));
+        let old_side = Arc::new(OldSide::new(client.clone(), root.clone()));
         let server = DiffLsp {
             exits: BackendExits::new(client.clone(), backends.clone(), failed_backends.clone()),
             client,
@@ -304,6 +308,7 @@ impl DiffLsp {
             editor_support: std::sync::RwLock::new(EditorSupport::default()),
             notification_tx,
             notification_rx: Mutex::new(Some(notification_rx)),
+            old_side,
         };
         info!("Starting server: {:?}", server);
         server
@@ -591,6 +596,18 @@ impl DiffLsp {
         tag_item(item, file_type)
     }
 
+    /// The old-side query for a position on a removed line; `None` for any
+    /// other line, or when it can't be answered.
+    async fn old_side_query(&self, params: &TextDocumentPositionParams) -> Option<OldSideQuery> {
+        if self.old_side.mode() == RemovedLinesMode::Off {
+            return None;
+        }
+        let diff = self.get_diff(&params.text_document.uri).await?;
+        self.old_side
+            .query(diff, params, self.diff_locations_mode())
+            .await
+    }
+
     fn diff_locations_mode(&self) -> DiffLocationsMode {
         *self.diff_locations_mode.lock().unwrap()
     }
@@ -805,13 +822,19 @@ impl LanguageServer for DiffLsp {
         let configs =
             BackendConfigs::from_initialization_options(params.initialization_options.as_ref());
         if let Ok(mut c) = self.backend_configs.write() {
-            *c = configs;
+            *c = configs.clone();
         }
         let editor_support = EditorSupport::from_capabilities(&params.capabilities);
         info!("Editor support: {:?}", editor_support);
         if let Ok(mut s) = self.editor_support.write() {
             *s = editor_support.clone();
         }
+        self.old_side
+            .configure(configs.clone(), editor_support.clone());
+        self.old_side
+            .set_mode(RemovedLinesMode::from_initialization_options(
+                params.initialization_options.as_ref(),
+            ));
         info!("Starting initialize");
         self.spawn_startup_backends().await;
         let mut initializing = tokio::task::JoinSet::new();
@@ -945,6 +968,9 @@ impl LanguageServer for DiffLsp {
             position.position.line, position.position.character,
         );
         let (diff_uri, line) = (position.text_document.uri.clone(), position.position.line);
+        if let Some(old) = self.old_side_query(position).await {
+            return Ok(old.hover(params).await);
+        }
         let Some((backend, mapped, source_map)) = self.map_position(position).await else {
             return Ok(None);
         };
@@ -990,6 +1016,10 @@ impl LanguageServer for DiffLsp {
     }
 
     async fn references(&self, params: ReferenceParams) -> LspResult<Option<Vec<Location>>> {
+        if let Some(old) = self.old_side_query(&params.text_document_position).await {
+            let locations = old.references(params).await;
+            return Ok(locations.map(|l| self.project_root.editor_locations(l)));
+        }
         let diff_uri = params.text_document_position.text_document.uri.clone();
         let Some((backend, mapped, _)) = self.map_position(&params.text_document_position).await
         else {
@@ -1012,6 +1042,13 @@ impl LanguageServer for DiffLsp {
         &self,
         params: GotoDefinitionParams,
     ) -> LspResult<Option<GotoDefinitionResponse>> {
+        if let Some(old) = self
+            .old_side_query(&params.text_document_position_params)
+            .await
+        {
+            let response = old.goto_definition(params).await;
+            return Ok(response.map(|r| self.project_root.editor_definition(r)));
+        }
         let diff_uri = params
             .text_document_position_params
             .text_document
@@ -1040,6 +1077,13 @@ impl LanguageServer for DiffLsp {
         &self,
         params: GotoTypeDefinitionParams,
     ) -> LspResult<Option<GotoTypeDefinitionResponse>> {
+        if let Some(old) = self
+            .old_side_query(&params.text_document_position_params)
+            .await
+        {
+            let response = old.goto_type_definition(params).await;
+            return Ok(response.map(|r| self.project_root.editor_definition(r)));
+        }
         let diff_uri = params
             .text_document_position_params
             .text_document
