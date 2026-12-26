@@ -17,6 +17,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tower_lsp::lsp_types::*;
 use tower_lsp::{LanguageServer, LspService};
 
+/// Has demo.go as the diff shows it.
+const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/go_checkout");
 const BUN_FIXTURE: &str = "tests/data/go_diff.bun_client";
 /// Header lines at the top of the bun client's init file.
 const HEADERS: usize = 5;
@@ -322,11 +324,11 @@ fn lsp_positions_apply_to_diagnostics_and_symbols() {
 
 #[tokio::test]
 async fn client_without_init_file() {
-    let service = service("", Startup::NoInitFile, "/src/demo");
+    let service = service("", Startup::NoInitFile, ROOT);
     let server = service.inner();
     let result = server
         .initialize(init_params(json!({
-            "rootUri": "file:///src/demo",
+            "rootUri": format!("file://{ROOT}"),
             "initializationOptions": {"positions": "lsp"},
         })))
         .await
@@ -344,13 +346,13 @@ async fn client_without_init_file() {
         .await;
     assert_eq!(
         hover(server, &uri, MUL_LINE, MUL_COLUMN).await.unwrap(),
-        "file:///src/demo/demo.go 13:8"
+        format!("file://{ROOT}/demo.go 13:8")
     );
     // `func Mul` is the text's 10th line.
     let locations = definition(server, &uri, MUL_LINE, MUL_COLUMN).await;
     assert_eq!(locations[0].uri, uri);
     assert_eq!(locations[0].range.start, Position::new(9, 7));
-    assert_eq!(locations[1].uri.path(), "/src/demo/demo.go");
+    assert_eq!(locations[1].uri.path(), format!("{ROOT}/demo.go"));
     let line = text.lines().nth(9).unwrap();
     assert!(line[7..].starts_with("Mul"), "{line}");
 
@@ -369,7 +371,7 @@ async fn client_without_init_file() {
     server.execute_command(refresh).await.unwrap();
     assert_eq!(
         hover(server, &uri, MUL_LINE + 2, MUL_COLUMN).await.unwrap(),
-        "file:///src/demo/demo.go 13:8"
+        format!("file://{ROOT}/demo.go 13:8")
     );
     assert!(hover(server, &uri, 6, 0).await.is_none());
 
@@ -394,7 +396,7 @@ async fn init_file_client_keeps_the_file_and_its_line_numbers() {
     // doesn't, positions are 1-based lines of the init file, and the rootUri
     // isn't the project (the bun client sends "/").
     for startup in [Startup::Explicit, scanned()] {
-        let service = service("/src/demo", startup, "/src/demo");
+        let service = service(ROOT, startup, ROOT);
         let server = service.inner();
         let result = server
             .initialize(init_params(json!({"rootUri": "file:///"})))
@@ -409,7 +411,7 @@ async fn init_file_client_keeps_the_file_and_its_line_numbers() {
         server.did_open(opened(&uri, "diff", diff_text())).await;
 
         let line = MUL_LINE + HEADERS as u32 + 1;
-        let expected = "file:///src/demo/demo.go 13:8";
+        let expected = format!("file://{ROOT}/demo.go 13:8");
         assert_eq!(
             hover(server, &uri, line, MUL_COLUMN).await.unwrap(),
             expected
