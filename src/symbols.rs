@@ -7,99 +7,18 @@
 //!
 //! # Line-number conventions
 //!
-//! These mirror the forward mapping used by the other handlers (hover,
-//! definition, ...):
-//!
-//! * `ParsedDiff.lines_map` keys ([`InputLineNumber`]) are used *directly* as
-//!   the diff buffer's LSP `position.line` (see `DiffLsp::get_source_map`).
-//! * [`SourceLineNumber`] is 1-based (it comes from the `+start` of a hunk
-//!   header) while LSP ranges coming from backends are 0-based, so the
-//!   handlers send `source_line - 1` to the backends.
-//!
-//! The reverse mapping is therefore: backend line `b` -> source line `b + 1`
-//! -> the input line whose diff line has that source line number and is
-//! visible (added or unmodified).  Removed lines carry the source line number
-//! of the following line, so they are never targets of the reverse mapping.
+//! See [`crate::line_index`].  A backend line that isn't visible in the diff
+//! (added or unmodified) has no position in the buffer, so ranges are clamped to
+//! the lines that are.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use tower_lsp::lsp_types::{
     DocumentSymbol, DocumentSymbolResponse, Position, Range, SymbolInformation, SymbolKind,
 };
 
-use crate::parsers::utils::{LineType, ParsedDiff};
-
-/// A visible (added / unmodified) line of a file inside the diff buffer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VisibleLine {
-    /// Line in the diff buffer (LSP coordinates, see module docs).
-    pub input_line: u32,
-    /// Length of the whole diff buffer line (prefix included) in UTF-16 code units.
-    pub len: u32,
-}
-
-/// Reverse index for one file of the diff.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileIndex {
-    /// Relative path, as it appears in the diff.
-    pub filename: String,
-    /// First diff buffer line belonging to this file.
-    pub first_input_line: u32,
-    /// Last diff buffer line belonging to this file.
-    pub last_input_line: u32,
-    /// UTF-16 length of the last diff buffer line of this file.
-    pub last_line_len: u32,
-    /// 0-based source line (backend coordinates) -> diff buffer line.
-    pub visible: BTreeMap<u32, VisibleLine>,
-}
-
-fn utf16_len(s: &str) -> u32 {
-    s.encode_utf16().count() as u32
-}
-
-/// Builds one [`FileIndex`] per file present in `lines_map`, ordered by their
-/// position in the diff buffer.
-///
-/// If the same source line shows up more than once for a file (e.g. a file
-/// listed both under staged and unstaged changes in magit), the first
-/// occurrence in the buffer wins.
-pub fn build_file_indexes(diff: &ParsedDiff) -> Vec<FileIndex> {
-    let mut by_file: HashMap<&str, FileIndex> = HashMap::new();
-
-    let mut keys: Vec<_> = diff.lines_map.keys().copied().collect();
-    keys.sort();
-
-    for key in keys {
-        let (filename, diff_line) = &diff.lines_map[&key];
-        let input_line = key.0;
-        let len = utf16_len(&diff_line.line);
-        let entry = by_file
-            .entry(filename.as_str())
-            .or_insert_with(|| FileIndex {
-                filename: filename.clone(),
-                first_input_line: input_line,
-                last_input_line: input_line,
-                last_line_len: len,
-                visible: BTreeMap::new(),
-            });
-        // keys are iterated in ascending order
-        entry.last_input_line = input_line;
-        entry.last_line_len = len;
-
-        let source_line = diff_line.source_line_number.0;
-        if matches!(diff_line.line_type, LineType::Added | LineType::Unmodified) && source_line > 0
-        {
-            entry
-                .visible
-                .entry(source_line - 1)
-                .or_insert(VisibleLine { input_line, len });
-        }
-    }
-
-    let mut files: Vec<FileIndex> = by_file.into_values().collect();
-    files.sort_by_key(|f| f.first_input_line);
-    files
-}
+use crate::line_index::{build_file_indexes, FileIndex};
+use crate::parsers::utils::ParsedDiff;
 
 /// Translates a backend (source file) range into diff buffer coordinates.
 ///
@@ -114,8 +33,8 @@ pub fn translate_range(index: &FileIndex, range: &Range, prefix: u32) -> Option<
         return None;
     }
     let mut in_range = index.visible.range(start_line..=end_line);
-    let (&first_src, &first) = in_range.next()?;
-    let (&last_src, &last) = in_range.next_back().unwrap_or((&first_src, &first));
+    let (&first_src, first) = in_range.next()?;
+    let (&last_src, last) = in_range.next_back().unwrap_or((&first_src, first));
 
     let start = if first_src == start_line {
         Position::new(
@@ -287,7 +206,7 @@ pub fn build_diff_symbols(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parsers::utils::Parsable;
+    use crate::parsers::utils::{LineType, Parsable};
     use tower_lsp::lsp_types::{Location, Url};
 
     // Line numbers (1-based, as in an editor) on the right.
