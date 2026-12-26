@@ -148,11 +148,6 @@ pub fn backend_line_to_source_line(line: u32) -> Option<SourceLineNumber> {
 ///
 /// Removed lines are skipped: they don't exist in the new file, and their
 /// `source_line_number` points at the neighbouring new-file line.
-///
-/// For code-review-server buffers, completely empty lines are skipped too: every real
-/// diff line there carries a two-character marker (`"  "` for an empty context line), and
-/// the parser also records the blank separator line after a hunk as an unmodified line
-/// with a bogus source line number.
 #[derive(Debug, Default, Clone)]
 pub struct ReverseIndex {
     map: HashMap<(String, u32), (InputLineNumber, DiffLine)>,
@@ -160,13 +155,9 @@ pub struct ReverseIndex {
 
 impl ReverseIndex {
     pub fn build(diff: &ParsedDiff) -> Self {
-        let skip_empty = diff.marker_width > 1;
         let mut map: HashMap<(String, u32), (InputLineNumber, DiffLine)> = HashMap::new();
         for (input_line, (filename, diff_line)) in diff.lines_map.iter() {
             if diff_line.line_type == LineType::Removed {
-                continue;
-            }
-            if skip_empty && diff_line.line.is_empty() {
                 continue;
             }
             let key = (filename.clone(), diff_line.source_line_number.0);

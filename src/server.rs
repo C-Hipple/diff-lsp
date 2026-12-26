@@ -99,7 +99,7 @@ pub fn create_backends_map(
 static ROOT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^Root:\s+(.*)").unwrap());
 static WORKTREE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^Worktree:\s+(.*)").unwrap());
 static FILE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(modified|new file|deleted)\s+(.*)").unwrap());
+    LazyLock::new(|| Regex::new(r"^(modified|new file|deleted|renamed)\s+(.*)").unwrap());
 static DIFF_GIT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^diff --git\s+(.*)").unwrap());
 
 pub fn read_initialization_params_from_tempfile(

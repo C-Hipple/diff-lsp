@@ -472,7 +472,7 @@ modified     src/lib.rs\n\
         // a title after its `┌─ `.
         let raw = format!(
             "{}{}",
-            RUST_BUFFER_HEAD,
+            RUST_BUFFER_HEAD.replace("-1,3 +1,4", "-1,4 +1,5"),
             "  // ┌──────┐\n\
   ┌──────┐\n\
   │ box  │\n\

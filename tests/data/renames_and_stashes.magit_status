@@ -1,0 +1,54 @@
+Project: magit: demo
+Root: /tmp/demo/
+Buffer: demo
+Type: magit-status
+Head:     main first commit
+
+Unstaged changes (2)
+modified   src/a.rs
+@@ -1,5 +1,5 @@
+ pub fn a1() {}
+-pub fn a2() {}
++pub fn a2_changed() {}
+ pub fn a3() {}
+ pub fn a4() {}
+ pub fn a5() {}
+modified   src/nonl.rs
+@@ -1,2 +1,3 @@
+ pub fn n1() {}
+-pub fn n2() {}
+\ No newline at end of file
++pub fn n2_changed() {}
++pub fn n3() {}
+\ No newline at end of file
+
+Staged changes (4)
+new file   src/fresh.rs
+@@ -0,0 +1 @@
++pub fn fresh() {}
+deleted    src/gone.rs
+@@ -1 +0,0 @@
+-gone
+modified   src/my file.rs
+@@ -1 +1 @@
+-pub fn s1() {}
++pub fn s1x() {}
+renamed    src/old.rs -> src/new.rs
+rename from src/old.rs
+rename to src/new.rs
+@@ -1,7 +1,7 @@
+ pub fn o1() {}
+ pub fn o2() {}
+ pub fn o3() {}
+-pub fn o4() {}
++pub fn o4_changed() {}
+ pub fn o5() {}
+ pub fn o6() {}
+ pub fn o7() {}
+
+Stashes (1)
+stash@{0} WIP on main: 6b1384f first commit
+
+Recent commits
+6b1384f main first commit
+

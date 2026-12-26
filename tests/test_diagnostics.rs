@@ -227,8 +227,8 @@ fn reverse_index_code_review_server_fixture() {
     assert_eq!(*input, InputLineNumber(89));
     assert_eq!(line.line_type, LineType::Unmodified);
 
-    // The blank separator line after the first README hunk (input 47) is parsed as an
-    // unmodified "source line 40" which isn't part of the hunk (+33,7 => 33..=39).
+    // The blank separator line after the first README hunk (input 47) would be source
+    // line 40, which isn't part of the hunk (+33,7 => 33..=39).
     assert!(index.lookup("README.md", SourceLineNumber(40)).is_none());
     // ...but a real empty context line ("  ", input 46 => source 39) is kept.
     assert_eq!(

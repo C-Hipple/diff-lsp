@@ -100,8 +100,9 @@ impl SourceMap {
 /// git and magit put the source right after it ("+foo"). code-review-server
 /// renders a marker and a space ("+ foo"), blank lines included ("+ "), so
 /// every line of its hunks has a space second and is at least two long,
-/// while a git diff's blank lines are the bare marker. Empty lines are the
-/// separators some buffers put between hunks, not diff lines, and say nothing.
+/// while a git diff's blank lines are the bare marker. Empty lines say
+/// nothing: they are blank lines whose marker was stripped, or separators
+/// inside a hunk whose length is overstated (see `CodeReviewDiff::parse`).
 pub fn infer_marker_width<'a>(lines: impl Iterator<Item = &'a str>) -> u32 {
     let mut saw_line = false;
     for line in lines.filter(|l| !l.is_empty() && delta_marker_width(l).is_none()) {
@@ -223,5 +224,6 @@ pub fn is_file_header(line: &str) -> bool {
     line.starts_with("modified ")
         || line.starts_with("new file ")
         || line.starts_with("deleted ")
+        || line.starts_with("renamed ")
         || line.starts_with("diff --git ")
 }

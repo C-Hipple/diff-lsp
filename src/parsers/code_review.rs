@@ -26,9 +26,16 @@ const CODE_REVIEW_FLAVOR: DiffFlavor = DiffFlavor {
 impl Parsable for CodeReviewDiff {
     fn parse(source: &str) -> Option<ParsedDiff> {
         let start = Instant::now();
-        let cr_diff = CodeReviewDiff::self_parse(source);
+        let mut cr_diff = CodeReviewDiff::self_parse(source);
         let marker_width =
             infer_marker_width(cr_diff.lines_map.values().map(|(_, l)| l.line.as_str()));
+        if marker_width > 1 {
+            // Every diff line in code-review-server's layout is at least
+            // "  ", so an empty one is a separator.  Hunk lengths alone don't
+            // catch these: it overstates the length of a one-line hunk,
+            // writing git's `@@ -40 +40 @@` as `@@ -40,40 +40,40 @@`.
+            cr_diff.lines_map.retain(|_, (_, l)| !l.line.is_empty());
+        }
         info!(
             "Parsed CodeReviewDiff: {} files, {} mapped lines in {:?}",
             cr_diff.filenames.len(),

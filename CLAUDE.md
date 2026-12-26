@@ -41,7 +41,7 @@ The editor writes a tempfile at `/tmp/diff_lsp_*` containing `Root:`, optional `
 
 ## Tests
 
-Tests live in `tests/` with fixture data in `tests/data/`. Test files: `test_lib.rs` (parsing, line mapping), `test_server.rs` (init params, worktree), `test_code_review_server.rs` (code-review format), `test_raw_git_diff.rs` (git diff format), `test_diagnostics.rs` (diagnostics mapping), `test_client.rs` (backend response reading, diagnostics capture), `test_positions.rs` (column mapping), `test_robustness.rs` (large line numbers, malformed input, no-panic paths).
+Tests live in `tests/` with fixture data in `tests/data/`. Test files: `test_lib.rs` (parsing, line mapping), `test_server.rs` (init params, worktree), `test_code_review_server.rs` (code-review format), `test_raw_git_diff.rs` (git diff format), `test_diagnostics.rs` (diagnostics mapping), `test_client.rs` (backend response reading, diagnostics capture), `test_positions.rs` (column mapping), `test_robustness.rs` (large line numbers, malformed input, no-panic paths), `test_hunk_boundaries.rs` (renames, no-newline markers, where hunks end).
 
 ## Logging
 
