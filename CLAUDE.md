@@ -28,8 +28,9 @@ diff-lsp is a **middleware LSP server** written in Rust. It sits between a text 
 - **`src/line_index.rs`** — `LineIndex`: source line → diff-buffer line, shared by diagnostics, diff locations (`reverse_map.rs`) and document symbols (`symbols.rs`).
 - **`src/parsers/`** — Diff format parsers behind the `Parsable` trait. Implementations: `MagitDiff` (magit-status buffers), `CodeReviewDiff` (code-review formats), both thin wrappers over the shared `hunk_walker::walk_hunks`, and `GitDiff` (plain `git diff`/`diff -u` output, used when the header block has no `Type:`). Produces `ParsedDiff` with line-number mappings.
 - **`src/project_root.rs`** — `ProjectRoot`: the root the editor gave and its symlink-free form. Backends only see the latter; their results are moved back under the former.
+- **`src/backend_config.rs`** — Per-language backend command, args, options and settings from `initializationOptions.backends`; answers `workspace/configuration`.
 - **`src/lib.rs`** — `SupportedFileType` enum (Rust/Go/Python/TypeScript), file-type-to-LSP-command mapping.
-- **`src/main.rs`** — Entry point. Reads init params from `/tmp/diff_lsp_*` tempfile, detects languages, spawns backend LSPs, starts the server.
+- **`src/main.rs`** — Entry point. Reads init params from `/tmp/diff_lsp_*` tempfile, detects languages, starts the server; backend LSPs are spawned in `initialize`, once their configuration is known.
 
 ### Key Types
 
@@ -43,7 +44,7 @@ The editor writes a tempfile at `/tmp/diff_lsp_*` containing `Root:`, optional `
 
 ## Tests
 
-Tests live in `tests/` with fixture data in `tests/data/`. Test files: `test_lib.rs` (parsing, line mapping), `test_server.rs` (init params, worktree), `test_code_review_server.rs` (code-review format), `test_raw_git_diff.rs` (git diff format), `test_diagnostics.rs` (diagnostics mapping), `test_client.rs` (backend response reading, diagnostics capture), `test_startup_fetch.rs` (`fetchOnStartup`, against a local origin), `test_line_index.rs` (reverse line index), `test_positions.rs` (column mapping), `test_robustness.rs` (large line numbers, malformed input, no-panic paths), `test_hunk_boundaries.rs` (renames, no-newline markers, where hunks end), `test_paths.rs` (symlinked roots; spaces, quotes and non-ASCII in paths), `test_git_diff.rs` (plain git output, parser dispatch).
+Tests live in `tests/` with fixture data in `tests/data/`. Test files: `test_lib.rs` (parsing, line mapping), `test_server.rs` (init params, worktree), `test_code_review_server.rs` (code-review format), `test_raw_git_diff.rs` (git diff format), `test_diagnostics.rs` (diagnostics mapping), `test_client.rs` (backend response reading, diagnostics capture), `test_startup_fetch.rs` (`fetchOnStartup`, against a local origin), `test_line_index.rs` (reverse line index), `test_positions.rs` (column mapping), `test_robustness.rs` (large line numbers, malformed input, no-panic paths), `test_hunk_boundaries.rs` (renames, no-newline markers, where hunks end), `test_paths.rs` (symlinked roots; spaces, quotes and non-ASCII in paths), `test_git_diff.rs` (plain git output, parser dispatch), `test_backend_config.rs` (backend configuration).
 
 ## Logging
 
