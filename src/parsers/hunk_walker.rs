@@ -11,6 +11,7 @@ use std::str::FromStr;
 
 use log::{trace, warn};
 
+use crate::parsers::file_header::file_header_filename;
 use crate::parsers::utils::*;
 
 /// Describes the format-specific parts of a diff buffer.
@@ -28,36 +29,6 @@ pub(crate) struct WalkedDiff {
     pub filenames: Vec<String>,
     pub lines_map: HashMap<InputLineNumber, (String, DiffLine)>,
     pub total_lines: usize,
-}
-
-/// The relative filename named by a file-section header (`modified   x`,
-/// `new file   x`, `deleted   x`, `renamed   x`, `diff --git a/x b/x`), or
-/// `None` if `line` isn't one.  A header with no filename (`modified`) yields
-/// `""`.
-///
-/// Hunks are read against the new version of a file, so a rename is named by
-/// its new path.  Magit writes `renamed    old -> new`, code-review-server
-/// `renamed      new`.
-pub(crate) fn file_header_filename(line: &str) -> Option<&str> {
-    if !is_file_header(line) {
-        return None;
-    }
-    if let Some(renamed) = line.strip_prefix("renamed ") {
-        let new_name = renamed.rsplit_once(" -> ").map_or(renamed, |(_, new)| new);
-        return Some(new_name.trim());
-    }
-    let Some(last) = line.split_whitespace().last() else {
-        return Some("");
-    };
-    if line.starts_with("diff --git") {
-        Some(
-            last.strip_prefix("b/")
-                .or_else(|| last.strip_prefix("a/"))
-                .unwrap_or(last),
-        )
-    } else {
-        Some(last)
-    }
 }
 
 /// Whether `line` opens a block of review comments or plugin annotations.
@@ -104,7 +75,7 @@ pub(crate) fn walk_hunks(source: &str, flavor: &DiffFlavor) -> WalkedDiff {
     let mut diff = WalkedDiff::default();
 
     let mut found_headers = false;
-    let mut current_filename = "";
+    let mut current_filename = String::new();
     let mut building_hunk = false;
     let mut hunk_start: u32 = 0; // first source line of the current hunk
     let mut at_source_line: u32 = 0; // offset into the current hunk
@@ -133,7 +104,7 @@ pub(crate) fn walk_hunks(source: &str, flavor: &DiffFlavor) -> WalkedDiff {
         if let Some(filename) = file_header_filename(line) {
             current_filename = filename;
             trace!("Current filename when parsing: {:?}", current_filename);
-            diff.filenames.push(current_filename.to_string());
+            diff.filenames.push(current_filename.clone());
             building_hunk = false;
             continue;
         }
@@ -208,7 +179,7 @@ pub(crate) fn walk_hunks(source: &str, flavor: &DiffFlavor) -> WalkedDiff {
             diff.lines_map.insert(
                 InputLineNumber::new(line_num),
                 (
-                    current_filename.to_string(),
+                    current_filename.clone(),
                     DiffLine {
                         line_type,
                         line: line.to_string(),

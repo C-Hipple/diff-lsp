@@ -68,7 +68,7 @@ Configure it with `initializationOptions` from your editor:
 |----------|-----------|
 | `both` (default) | Diff locations first, then all source locations (deduplicated). |
 | `prefer` | Each source location visible in the diff is replaced by its diff location; others are kept. |
-| `off`    | Backend results are returned unchanged. |
+| `off`    | Only the backend's source locations are returned. |
 
 Locations outside the project root (std lib, dependencies) and lines that are not shown in the diff (including removed lines) are returned as plain source locations.
 
@@ -96,6 +96,8 @@ diff-lsp reads its context (`Root:`, optional `Worktree:`, and the diff) from an
 1. A path on the command line: `diff-lsp --init <path>`, `--init=<path>`, or a bare `diff-lsp <path>` (`--init` wins if both are given)
 2. The `DIFF_LSP_INIT_FILE` environment variable
 3. The newest `diff_lsp_*` file in the system temp dir (`$TMPDIR`, as used by Emacs on macOS) or `/tmp`
+
+A root that is, or is under, a symlink (such as `/tmp` on macOS) is resolved before it's sent to the backends, which only recognise files by their real path. Results come back under the root you gave, so you stay in the path you opened; files outside the project keep the path the backend reports.
 
 ## Worktree Integration
 

@@ -28,6 +28,8 @@ The initialization tempfile supports the following fields:
 * ``modified <file>``, ``new file <file>``, ``deleted <file>``: Used to detect which languages should be activated based on file extensions.
 * ``diff --git ...``: Standard git diff headers are also parsed to detect active languages.
 
+A root that is, or is under, a symlink (such as ``/tmp`` on macOS) is resolved before it's sent to the backends, which only recognise files by their real path. Results come back under the root you gave, so you stay in the path you opened; files outside the project keep the path the backend reports.
+
 Initialization Options
 ----------------------
 
