@@ -82,6 +82,10 @@ Backend LSPs are started for the languages found in the initialization file. If 
 
 If a backend binary is missing (e.g. `pylsp` isn't installed) or fails to initialize, diff-lsp keeps running without it and shows a warning such as `pylsp not found; Python features disabled`. It doesn't retry that backend for the rest of the session.
 
+If a running backend crashes, diff-lsp says so with a warning and restarts it the next time it's needed, reopening the source files of the open diffs. A backend that keeps crashing is disabled after 3 restarts (a crash after 10 minutes of running starts the count again).
+
+When the editor sends `exit` or closes stdin, diff-lsp asks its backends to shut down, kills any that don't within 2 seconds, and exits.
+
 Hover, definition, type definition and references return an empty result (not an error) on lines that don't map to source, like headers, comments and blank lines.
 
 ## Git fetch

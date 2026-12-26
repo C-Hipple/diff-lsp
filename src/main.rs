@@ -8,6 +8,7 @@ use expanduser::expanduser;
 use log::{info, LevelFilter, Log, Metadata, Record, SetLoggerError};
 use tower_lsp::{LspService, Server};
 
+use diff_lsp::lifecycle::{shutdown_backends, StopSignal};
 use diff_lsp::server::{read_initialization_params_from_tempfile, BackendsMap, DiffLsp};
 use diff_lsp::utils::{
     get_most_recent_file_in_dirs, init_file_scan_dirs, init_file_source, InitFileSource,
@@ -174,9 +175,14 @@ async fn main() {
 
     info!("Starting server@{:?}", backend_root);
 
-    Server::new(stdin, stdout, socket)
-        .serve(diff_lsp_service)
-        .await;
+    let backends = diff_lsp_service.inner().backends.clone();
+    let stop = StopSignal::default();
+    let server = Server::new(stop.reader(stdin), stdout, socket);
+    stop.run(server.serve(stop.service(diff_lsp_service))).await;
+    shutdown_backends(&backends).await;
     info!("Goodbye world.");
     log::logger().flush();
+    // Returning would wait for tokio's blocking read of stdin, which only ends
+    // when the editor closes the pipe.
+    std::process::exit(0);
 }
