@@ -183,6 +183,7 @@ dependencies = [
  "strum_macros",
  "tokio",
  "tower-lsp",
+ "tower-service",
  "url",
 ]
 

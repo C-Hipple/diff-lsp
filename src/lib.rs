@@ -7,6 +7,7 @@ use strum_macros::EnumIter;
 pub mod backend_config;
 pub mod client;
 pub mod diagnostics;
+pub mod lifecycle;
 pub mod line_index;
 pub mod parsers;
 pub mod project_root;
