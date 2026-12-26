@@ -47,6 +47,23 @@ Initialization Options
 
 * ``fetchOnStartup``: whether to run ``git fetch origin`` in the background at startup.
   ``true`` (default) or ``false``. The ``refresh`` and ``fetch`` commands always fetch.
+* ``backends``: configures the backend LSP of each language. The keys are ``rust``, ``go``, ``python``, ``typescript``, ``javascript``, ``c``, ``cpp``, ``java``, ``ruby`` and ``haskell``. Unset options keep their defaults.
+
+  * ``command``: the program to run, a name on ``PATH`` or an absolute path.
+  * ``args``: an array of arguments, replacing the default ones.
+  * ``initializationOptions``: sent to the backend as is when it starts.
+  * ``settings``: the backend's settings as a nested object, including the server's own section name.
+  * ``enabled``: ``false`` never starts a backend for the language.
+
+.. code-block:: json
+
+   {
+     "backends": {
+       "python": {"command": "pyright-langserver", "args": ["--stdio"]},
+       "go": {"settings": {"gopls": {"staticcheck": true}}},
+       "ruby": {"enabled": false}
+     }
+   }
 
 Worktree Integration
 --------------------

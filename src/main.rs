@@ -8,7 +8,7 @@ use expanduser::expanduser;
 use log::{info, LevelFilter, Log, Metadata, Record, SetLoggerError};
 use tower_lsp::{LspService, Server};
 
-use diff_lsp::server::{create_backends_map, read_initialization_params_from_tempfile, DiffLsp};
+use diff_lsp::server::{read_initialization_params_from_tempfile, BackendsMap, DiffLsp};
 use diff_lsp::utils::{
     get_most_recent_file_in_dirs, init_file_scan_dirs, init_file_source, InitFileSource,
     INIT_FILE_ENV_VAR, INIT_FILE_PREFIX,
@@ -164,13 +164,11 @@ async fn main() {
         }
     }
 
-    info!("Starting to create backends");
-    // Only what the init file needs; other languages start lazily on didOpen.
-    let (backends, failures) = create_backends_map(langs, &backend_root);
-    info!("Done create backends");
     let (diff_lsp_service, socket) = LspService::new(|client| {
-        DiffLsp::new(client, backends, backend_root.to_string())
-            .with_backend_failures(failures)
+        // Backends start in `initialize`, which brings their configuration: only
+        // what the init file needs; other languages start lazily on didOpen.
+        DiffLsp::new(client, BackendsMap::new(), backend_root.to_string())
+            .with_startup_languages(langs)
             .with_startup_fetch(cwd)
     });
 

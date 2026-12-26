@@ -92,6 +92,34 @@ diff-lsp runs `git fetch origin` in the background, which updates your remote-tr
 - on the `refresh` command (`workspace/executeCommand`), after re-reading the open diff buffers, and on the `fetch` command, which waits for it to finish. The option doesn't affect these. They run in the worktree if there is one, otherwise in `Root:`.
 
 A failed fetch doesn't affect anything else.
+## Backend configuration
+
+Each language's backend can be configured under `backends` in `initializationOptions`. The keys are `rust`, `go`, `python`, `typescript`, `javascript`, `c`, `cpp`, `java`, `ruby` and `haskell`:
+
+```json
+{
+  "backends": {
+    "python": {
+      "command": "pyright-langserver",
+      "args": ["--stdio"],
+      "settings": { "python": { "analysis": { "typeCheckingMode": "strict" } } }
+    },
+    "go": { "settings": { "gopls": { "staticcheck": true } } },
+    "rust": { "settings": { "rust-analyzer": { "cargo": { "features": "all" } } } },
+    "ruby": { "enabled": false }
+  }
+}
+```
+
+| option | meaning |
+|--------|---------|
+| `command` | Program to run: a name on `PATH` or an absolute path (`~` is expanded). |
+| `args` | Array of arguments. Replaces the default ones, so set it along with `command` when switching to a different server. |
+| `initializationOptions` | Sent to the backend as is when it starts. |
+| `settings` | The backend's settings as a nested object, including the server's own section name (`gopls`, `rust-analyzer`, `python`, `pylsp`, ...). |
+| `enabled` | `false` never starts a backend for the language. |
+
+Options that aren't set keep their defaults; unknown or invalid ones are logged and ignored. `rust-analyzer`'s settings are also sent as its `initializationOptions` unless you set those yourself. Each language has one backend, so for example pyright and ruff can't run side by side.
 
 ## Initialization file
 
