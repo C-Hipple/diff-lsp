@@ -24,6 +24,7 @@ use crate::diagnostics::{
     map_diagnostics_for_diff, publish_diagnostics_from_notification, DiagnosticsMode,
     DiagnosticsStore,
 };
+use crate::lifecycle::{language_id, BackendExits};
 use crate::reverse_map::{DiffLocationMapper, DiffLocationsMode, ReverseIndex};
 use crate::symbols;
 use crate::utils::{fetch_origin_nonblocking, get_unique_elements};
@@ -68,7 +69,7 @@ pub fn spawn_backend(
         BackendFailure {
             file_type,
             command,
-            reason: "not found".to_string(),
+            reason: e.to_string(),
         }
     })
 }
@@ -161,9 +162,11 @@ pub struct DiffLsp {
     pub client: Client,
     /// Running, initialized backends.  Clone the `Arc` out under a read lock;
     /// don't hold the map lock across backend I/O.
-    pub backends: RwLock<BackendsMap>,
-    /// File types whose backend failed to start; not retried on every didOpen.
-    failed_backends: Mutex<HashSet<SupportedFileType>>,
+    pub backends: Arc<RwLock<BackendsMap>>,
+    /// File types whose backend failed to start or kept crashing; not retried on every didOpen.
+    failed_backends: Arc<Mutex<HashSet<SupportedFileType>>>,
+    /// Reports backends that exit and remembers which ones to restart.
+    exits: BackendExits,
     /// Failures from before the client was ready; shown in `initialized`.
     pending_failures: Mutex<Vec<BackendFailure>>,
     /// Serializes lazy backend startup so a language is only spawned once.
@@ -225,10 +228,13 @@ impl DiffLsp {
         for backend in backends.values() {
             backend.set_notification_handler(notification_tx.clone());
         }
+        let backends = Arc::new(RwLock::new(backends));
+        let failed_backends = Arc::new(Mutex::new(HashSet::new()));
         let server = DiffLsp {
+            exits: BackendExits::new(client.clone(), backends.clone(), failed_backends.clone()),
             client,
-            backends: RwLock::new(backends),
-            failed_backends: Mutex::new(HashSet::new()),
+            backends,
+            failed_backends,
             pending_failures: Mutex::new(vec![]),
             startup_lock: Mutex::new(()),
             command_override: None,
@@ -268,7 +274,57 @@ impl DiffLsp {
     }
 
     async fn get_backend(&self, file_type: SupportedFileType) -> Option<BackendHandle> {
-        self.backends.read().await.get(&file_type).cloned()
+        let backend = self.backends.read().await.get(&file_type).cloned()?;
+        if backend.has_exited() {
+            self.exits.handle_exit(file_type).await;
+            return None;
+        }
+        Some(backend)
+    }
+
+    /// The running backend for `file_type`, restarted first if it crashed.
+    async fn get_or_restart_backend(&self, file_type: SupportedFileType) -> Option<BackendHandle> {
+        if let Some(backend) = self.get_backend(file_type).await {
+            return Some(backend);
+        }
+        if self.exits.has_crashed(file_type) {
+            return self.ensure_backend(file_type, None).await;
+        }
+        None
+    }
+
+    /// Opens the source files of the open diffs in a backend that was just
+    /// (re)started, except those of `opening`, which `did_open` is about to open.
+    async fn open_sources(
+        &self,
+        file_type: SupportedFileType,
+        backend: &BackendHandle,
+        opening: Option<&ParsedDiff>,
+    ) {
+        let filenames: HashSet<String> = {
+            let diff_map = self.diff_map.lock().await;
+            diff_map
+                .values()
+                .flat_map(|diff| diff.filenames.iter())
+                .filter(|f| SupportedFileType::from_filename(f.to_string()) == Some(file_type))
+                .filter(|f| !opening.is_some_and(|diff| diff.filenames.contains(f)))
+                .cloned()
+                .collect()
+        };
+        for filename in filenames {
+            let Some(uri) = uri_from_relative_filename(self.root.clone(), &filename) else {
+                continue;
+            };
+            let Some(text) = uri.to_file_path().ok().and_then(|p| read_to_string(p).ok()) else {
+                info!("Skipping opening file {:?}", filename);
+                continue;
+            };
+            let language_id = language_id(file_type, &filename).to_string();
+            let params = DidOpenTextDocumentParams {
+                text_document: TextDocumentItem::new(uri, language_id, 1, text),
+            };
+            backend.did_open(&params).await;
+        }
     }
 
     async fn all_backends(&self) -> Vec<(SupportedFileType, BackendHandle)> {
@@ -290,8 +346,12 @@ impl DiffLsp {
 
     /// Returns the running backend for `file_type`, spawning and initializing
     /// it first if needed.  Failures are remembered so a missing binary is
-    /// only attempted (and reported) once per session.
-    async fn ensure_backend(&self, file_type: SupportedFileType) -> Option<BackendHandle> {
+    /// only attempted (and reported) once per session.  See `open_sources` for `opening`.
+    async fn ensure_backend(
+        &self,
+        file_type: SupportedFileType,
+        opening: Option<&ParsedDiff>,
+    ) -> Option<BackendHandle> {
         if let Some(backend) = self.get_backend(file_type).await {
             return Some(backend);
         }
@@ -333,10 +393,12 @@ impl DiffLsp {
         backend.initialized().await;
 
         let handle = Arc::new(backend);
+        self.open_sources(file_type, &handle, opening).await;
         self.backends
             .write()
             .await
             .insert(file_type, handle.clone());
+        self.exits.watch(file_type, &handle);
         Some(handle)
     }
 
@@ -387,7 +449,7 @@ impl DiffLsp {
             debug!("Position is on a removed line; nothing to query");
             return None;
         }
-        let Some(backend) = self.get_backend(source_map.file_type).await else {
+        let Some(backend) = self.get_or_restart_backend(source_map.file_type).await else {
             info!("No running backend for {:?}", source_map.file_type);
             return None;
         };
@@ -586,12 +648,13 @@ impl LanguageServer for DiffLsp {
                 .show_message(MessageType::WARNING, failure.user_message())
                 .await;
         }
-        for (_, backend) in self.all_backends().await {
+        for (file_type, backend) in self.all_backends().await {
             info!(
                 "Diff LSP doing initialized for backend: {:?}",
                 backend.lsp_command
             );
             backend.initialized().await;
+            self.exits.watch(file_type, &backend);
         }
         info!("Finished all initialized");
     }
@@ -666,7 +729,7 @@ impl LanguageServer for DiffLsp {
                     continue;
                 };
 
-                if let Some(backend) = self.ensure_backend(filetype).await {
+                if let Some(backend) = self.ensure_backend(filetype, Some(&diff)).await {
                     let mut these_params = params.clone();
                     // Here we need to break the LSP contract and use the originator's didOpen URI to read the contents of the file.
                     these_params.text_document.uri = file_uri;
@@ -795,7 +858,7 @@ impl LanguageServer for DiffLsp {
             let Some(file_type) = SupportedFileType::from_filename(filename.clone()) else {
                 continue;
             };
-            let Some(backend) = self.get_backend(file_type).await else {
+            let Some(backend) = self.get_or_restart_backend(file_type).await else {
                 continue;
             };
             let Some(uri) = uri_from_relative_filename(self.root.clone(), filename) else {

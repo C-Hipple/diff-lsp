@@ -18,6 +18,8 @@ Backend LSPs
 
 If a backend binary is missing or fails to initialize, ``diff-lsp`` keeps running without it and sends a ``window/showMessage`` warning such as ``pylsp not found; Python features disabled``. That backend isn't retried for the rest of the session.
 
+A running backend that crashes is restarted the next time it's needed, with a warning, and disabled after 3 restarts.
+
 Tempfile Format
 ~~~~~~~~~~~~~~~
 
