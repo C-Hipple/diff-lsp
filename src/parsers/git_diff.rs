@@ -22,6 +22,7 @@ pub struct GitDiff {
     pub filenames: Vec<String>, // relative path, i.e. src/client.rs
     pub lines_map: HashMap<InputLineNumber, (String, DiffLine)>,
     pub total_lines: usize,
+    sections: Vec<DiffSection>,
 }
 
 impl Parsable for GitDiff {
@@ -45,6 +46,7 @@ impl Parsable for GitDiff {
             parsed_at: Utc::now(),
             total_lines: diff.total_lines,
             marker_width: 1,
+            sections: diff.sections,
         })
     }
 }
@@ -104,6 +106,11 @@ impl GitDiff {
 
             // `\ No newline at end of file` is about the line above it.
             if line.starts_with('\\') {
+                if let Some(section) = diff.sections.last_mut() {
+                    if section.kind == SectionKind::Hunk {
+                        section.end = InputLineNumber::new(line_num);
+                    }
+                }
                 continue;
             }
 
@@ -134,6 +141,8 @@ impl GitDiff {
                 current = None;
                 renamed_to = None;
                 header_name = name_from_git_header(names);
+                diff.sections
+                    .push(DiffSection::new(SectionKind::File, line_num));
                 diff.filenames.extend(header_name.clone());
             } else if let Some(name) = line
                 .strip_prefix("diff --cc ")
@@ -143,6 +152,8 @@ impl GitDiff {
                 renamed_to = None;
                 header_name = None;
                 diff.filenames.push(unquote(name));
+                diff.sections
+                    .push(DiffSection::new(SectionKind::File, line_num));
             } else if let Some(name) = line
                 .strip_prefix("rename to ")
                 .or_else(|| line.strip_prefix("copy to "))
@@ -155,6 +166,11 @@ impl GitDiff {
                 diff.filenames.push(name.clone());
                 renamed_to = Some(name);
             } else if let Some((old, new)) = file_names_at(&lines[i..]) {
+                // A git header above has already started the section.
+                if diff.sections.last().map(|s| s.kind) != Some(SectionKind::File) {
+                    diff.sections
+                        .push(DiffSection::new(SectionKind::File, line_num));
+                }
                 let name = renamed_to
                     .take()
                     .unwrap_or_else(|| new_name(old, new, header_name.as_deref()));
@@ -169,6 +185,8 @@ impl GitDiff {
                 if current.is_none() {
                     continue;
                 }
+                diff.sections
+                    .push(DiffSection::new(SectionKind::Hunk, line_num));
                 hunk = match parse_header(line) {
                     Some((_, old_left, at_source_line, new_left)) => Hunk {
                         old_left,

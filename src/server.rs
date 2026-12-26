@@ -10,7 +10,10 @@ use std::path::PathBuf;
 use itertools::Itertools;
 use serde_json::Value;
 use tower_lsp::jsonrpc::{Error as LspError, Result as LspResult};
-use tower_lsp::lsp_types::request::{GotoTypeDefinitionParams, GotoTypeDefinitionResponse};
+use tower_lsp::lsp_types::request::{
+    GotoImplementationParams, GotoImplementationResponse, GotoTypeDefinitionParams,
+    GotoTypeDefinitionResponse,
+};
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer};
 
@@ -21,12 +24,14 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::backend_config::{split_args, BackendConfig, BackendConfigs};
 use crate::backend_events::{labelled_sender, start_forwarder, BackendEvent, EditorSupport};
+use crate::call_hierarchy::{tag_item, untag_item};
 use crate::checkout;
 use crate::client;
 use crate::diagnostics::{
     map_diagnostics_for_diff, publish_diagnostics_from_notification, DiagnosticsMode,
     DiagnosticsStore,
 };
+use crate::folding;
 use crate::hover::map_hover_range;
 use crate::lifecycle::BackendExits;
 use crate::parsers::file_header::{diff_git_filename, status_filename};
@@ -34,6 +39,7 @@ use crate::project_root::ProjectRoot;
 use crate::reverse_map::{DiffLocationMapper, DiffLocationsMode, ReverseIndex};
 use crate::symbols;
 use crate::utils::{fetch_on_startup, fetch_origin_nonblocking, get_unique_elements};
+use crate::workspace_symbols::merge_workspace_symbols;
 
 use crate::SupportedFileType;
 use crate::*;
@@ -567,6 +573,31 @@ impl DiffLsp {
         }
     }
 
+    /// The running backend a call hierarchy item came from, and the item as
+    /// that backend sent it.
+    async fn call_hierarchy_backend(
+        &self,
+        item: CallHierarchyItem,
+    ) -> Option<(SupportedFileType, BackendHandle, CallHierarchyItem)> {
+        let (file_type, mut item) = untag_item(item)?;
+        item.uri = self.project_root.to_backend_uri(item.uri);
+        let Some(backend) = self.get_or_restart_backend(file_type).await else {
+            info!("No running backend for {:?}", file_type);
+            return None;
+        };
+        Some((file_type, backend, item))
+    }
+
+    /// A backend's call hierarchy item as the editor gets it.
+    fn editor_item(
+        &self,
+        mut item: CallHierarchyItem,
+        file_type: SupportedFileType,
+    ) -> CallHierarchyItem {
+        item.uri = self.project_root.editor_uri(item.uri);
+        tag_item(item, file_type)
+    }
+
     fn diff_locations_mode(&self) -> DiffLocationsMode {
         *self.diff_locations_mode.lock().unwrap()
     }
@@ -840,6 +871,10 @@ impl LanguageServer for DiffLsp {
                 references_provider: Some(OneOf::Left(true)),
                 type_definition_provider: Some(TypeDefinitionProviderCapability::Simple(true)),
                 document_symbol_provider: Some(OneOf::Left(true)),
+                implementation_provider: Some(ImplementationProviderCapability::Simple(true)),
+                call_hierarchy_provider: Some(CallHierarchyServerCapability::Simple(true)),
+                workspace_symbol_provider: Some(OneOf::Left(true)),
+                folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
                 ..ServerCapabilities::default()
             },
         });
@@ -1038,6 +1073,151 @@ impl LanguageServer for DiffLsp {
                 Ok(None)
             }
         }
+    }
+
+    async fn goto_implementation(
+        &self,
+        params: GotoImplementationParams,
+    ) -> LspResult<Option<GotoImplementationResponse>> {
+        let diff_uri = params
+            .text_document_position_params
+            .text_document
+            .uri
+            .clone();
+        let Some((backend, mapped, _)) = self
+            .map_position(&params.text_document_position_params)
+            .await
+        else {
+            return Ok(None);
+        };
+        let mapped_params = GotoImplementationParams {
+            text_document_position_params: mapped,
+            ..params
+        };
+        match backend.goto_implementation(&mapped_params).await {
+            Ok(res) => Ok(self.map_definition_to_diff(&diff_uri, res).await),
+            Err(e) => {
+                warn!("Backend request failed: {:?}", e);
+                Ok(None)
+            }
+        }
+    }
+
+    // Call hierarchy items keep their source file locations whatever
+    // diffLocations says: clients send them back to ask for their calls, and
+    // the ranges of those calls are positions in the same file.
+    async fn prepare_call_hierarchy(
+        &self,
+        params: CallHierarchyPrepareParams,
+    ) -> LspResult<Option<Vec<CallHierarchyItem>>> {
+        let Some((backend, mapped, source_map)) = self
+            .map_position(&params.text_document_position_params)
+            .await
+        else {
+            return Ok(None);
+        };
+        let mapped_params = CallHierarchyPrepareParams {
+            text_document_position_params: mapped,
+            ..params
+        };
+        let items = backend
+            .prepare_call_hierarchy(&mapped_params)
+            .await
+            .unwrap_or_else(|e| {
+                warn!("Backend request failed: {:?}", e);
+                None
+            });
+        Ok(items.map(|items| {
+            items
+                .into_iter()
+                .map(|item| self.editor_item(item, source_map.file_type))
+                .collect()
+        }))
+    }
+
+    async fn incoming_calls(
+        &self,
+        params: CallHierarchyIncomingCallsParams,
+    ) -> LspResult<Option<Vec<CallHierarchyIncomingCall>>> {
+        let Some((file_type, backend, item)) = self.call_hierarchy_backend(params.item).await
+        else {
+            return Ok(None);
+        };
+        let params = CallHierarchyIncomingCallsParams { item, ..params };
+        let calls = backend.incoming_calls(&params).await.unwrap_or_else(|e| {
+            warn!("Backend request failed: {:?}", e);
+            None
+        });
+        Ok(calls.map(|calls| {
+            calls
+                .into_iter()
+                .map(|call| CallHierarchyIncomingCall {
+                    from: self.editor_item(call.from, file_type),
+                    from_ranges: call.from_ranges,
+                })
+                .collect()
+        }))
+    }
+
+    async fn outgoing_calls(
+        &self,
+        params: CallHierarchyOutgoingCallsParams,
+    ) -> LspResult<Option<Vec<CallHierarchyOutgoingCall>>> {
+        let Some((file_type, backend, item)) = self.call_hierarchy_backend(params.item).await
+        else {
+            return Ok(None);
+        };
+        let params = CallHierarchyOutgoingCallsParams { item, ..params };
+        let calls = backend.outgoing_calls(&params).await.unwrap_or_else(|e| {
+            warn!("Backend request failed: {:?}", e);
+            None
+        });
+        Ok(calls.map(|calls| {
+            calls
+                .into_iter()
+                .map(|call| CallHierarchyOutgoingCall {
+                    to: self.editor_item(call.to, file_type),
+                    from_ranges: call.from_ranges,
+                })
+                .collect()
+        }))
+    }
+
+    /// Asks every running backend; one that fails is left out of the result.
+    async fn symbol(
+        &self,
+        params: WorkspaceSymbolParams,
+    ) -> LspResult<Option<Vec<SymbolInformation>>> {
+        // Fixed order, so the result doesn't change between calls.
+        let mut backends: HashMap<_, _> = self.all_backends().await.into_iter().collect();
+        let requests: Vec<_> = SupportedFileType::iter()
+            .filter_map(|file_type| backends.remove(&file_type))
+            .map(|backend| {
+                let params = params.clone();
+                tokio::spawn(async move { backend.workspace_symbol(&params).await })
+            })
+            .collect();
+        let mut results = vec![];
+        for request in requests {
+            match request.await {
+                Ok(Ok(symbols)) => results.push(symbols.unwrap_or_default()),
+                Ok(Err(e)) => warn!("Backend request failed: {:?}", e),
+                Err(e) => warn!("Workspace symbol task failed: {:?}", e),
+            }
+        }
+        let mut symbols = merge_workspace_symbols(results);
+        for symbol in &mut symbols {
+            symbol.location.uri = self.project_root.editor_uri(symbol.location.uri.clone());
+        }
+        Ok(Some(symbols))
+    }
+
+    async fn folding_range(
+        &self,
+        params: FoldingRangeParams,
+    ) -> LspResult<Option<Vec<FoldingRange>>> {
+        let diff = self.get_diff(&params.text_document.uri).await;
+        Ok(diff.map(|diff| folding::folding_ranges(&diff)))
     }
 
     async fn document_symbol(

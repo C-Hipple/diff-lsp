@@ -13,6 +13,7 @@ pub struct MagitDiff {
     pub headers: HashMap<DiffHeader, String>,
     pub filenames: Vec<String>, // relative path, i.e. /src/client.rs
     pub lines_map: HashMap<InputLineNumber, (String, DiffLine)>,
+    sections: Vec<DiffSection>,
 }
 
 /// magit-status buffers have no review comments.
@@ -40,6 +41,7 @@ impl Parsable for MagitDiff {
             // hunks are often indented throughout, which would read as
             // code-review-server's "+ " layout.
             marker_width: 1,
+            sections: magit_diff.sections,
         })
     }
 }
@@ -51,6 +53,7 @@ impl MagitDiff {
             headers: walked.headers,
             filenames: walked.filenames,
             lines_map: walked.lines_map,
+            sections: walked.sections,
         }
     }
 }
