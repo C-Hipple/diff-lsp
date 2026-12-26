@@ -4,8 +4,10 @@ use url::Url;
 
 use strum_macros::EnumIter;
 
+pub mod checkout;
 pub mod client;
 pub mod diagnostics;
+pub mod hover;
 pub mod parsers;
 pub mod reverse_map;
 pub mod server;

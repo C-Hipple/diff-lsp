@@ -8,6 +8,7 @@ use expanduser::expanduser;
 use log::{info, LevelFilter, Log, Metadata, Record, SetLoggerError};
 use tower_lsp::{LspService, Server};
 
+use diff_lsp::checkout::missing_worktree_message;
 use diff_lsp::server::{create_backends_map, read_initialization_params_from_tempfile, DiffLsp};
 use diff_lsp::utils::{
     fetch_origin_nonblocking, get_most_recent_file_in_dirs, init_file_scan_dirs, init_file_source,
@@ -144,6 +145,7 @@ async fn main() {
     let _ = fetch_origin_nonblocking(&cwd);
 
     let mut backend_root = cwd.clone();
+    let mut worktree_warning = None;
     if let Some(wt) = worktree {
         // The worktree header is usually an absolute path (the
         // code-review-server writes one), but expand ~ and resolve
@@ -164,6 +166,7 @@ async fn main() {
                 "Worktree {:?} does not exist, falling back to root",
                 wt_path
             );
+            worktree_warning = Some(missing_worktree_message(&wt_path.to_string_lossy(), &cwd));
         }
     }
 
@@ -172,7 +175,9 @@ async fn main() {
     let (backends, failures) = create_backends_map(langs, &backend_root);
     info!("Done create backends");
     let (diff_lsp_service, socket) = LspService::new(|client| {
-        DiffLsp::new(client, backends, backend_root.to_string()).with_backend_failures(failures)
+        DiffLsp::new(client, backends, backend_root.to_string())
+            .with_backend_failures(failures)
+            .with_startup_warning(worktree_warning)
     });
 
     info!("Starting server@{:?}", backend_root);

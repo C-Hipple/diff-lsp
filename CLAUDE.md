@@ -26,6 +26,8 @@ diff-lsp is a **middleware LSP server** written in Rust. It sits between a text 
 - **`src/client.rs`** — `ClientForBackendServer` spawns and manages child LSP processes, communicating via JSON-RPC over stdin/stdout.
 - **`src/parsers/`** — Diff format parsers behind the `Parsable` trait. Implementations: `MagitDiff` (magit-status buffers), `CodeReviewDiff` (code-review formats), both thin wrappers over the shared `hunk_walker::walk_hunks`. Produces `ParsedDiff` with line-number mappings.
 - **`src/diagnostics.rs`** — Pure mapping of backend `publishDiagnostics` onto diff-buffer lines (`DiagnosticsStore`, `ReverseIndex`, `map_diagnostics_for_diff`, `DiagnosticsMode` from `initializationOptions.diagnostics`).
+- **`src/checkout.rs`** — Compares diff lines with the files on disk, so positions in a different checkout aren't looked up or mapped back.
+- **`src/hover.rs`** — Maps a hover's `range` to the diff buffer.
 - **`src/lib.rs`** — `SupportedFileType` enum (Rust/Go/Python/TypeScript), file-type-to-LSP-command mapping.
 - **`src/main.rs`** — Entry point. Reads init params from `/tmp/diff_lsp_*` tempfile, detects languages, spawns backend LSPs, starts the server.
 
