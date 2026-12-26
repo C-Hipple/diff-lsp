@@ -7,6 +7,7 @@ use std::time::SystemTime;
 use tokio::process::Command;
 
 use log::{info, warn};
+use serde_json::Value;
 
 /// Prefix of the initialization tempfiles written by editor integrations.
 pub const INIT_FILE_PREFIX: &str = "diff_lsp_";
@@ -44,6 +45,19 @@ pub fn fetch_origin_nonblocking(repo_path: &str) -> Option<tokio::process::Child
         Err(e) => {
             warn!("Failed to spawn git fetch in {:?}: {}", repo_path, e);
             None
+        }
+    }
+}
+
+/// Whether to run `git fetch origin` at startup:
+/// `{"fetchOnStartup": true | false}` in `initializationOptions`.  Defaults to true.
+pub fn fetch_on_startup(options: Option<&Value>) -> bool {
+    match options.and_then(|o| o.get("fetchOnStartup")) {
+        Some(Value::Bool(fetch)) => *fetch,
+        None | Some(Value::Null) => true,
+        Some(other) => {
+            warn!("Ignoring invalid fetchOnStartup {}; using true", other);
+            true
         }
     }
 }
