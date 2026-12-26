@@ -26,7 +26,7 @@ use crate::diagnostics::{
 };
 use crate::reverse_map::{DiffLocationMapper, DiffLocationsMode, ReverseIndex};
 use crate::symbols;
-use crate::utils::{fetch_origin_nonblocking, get_unique_elements};
+use crate::utils::{fetch_on_startup, fetch_origin_nonblocking, get_unique_elements};
 
 use crate::SupportedFileType;
 use crate::*;
@@ -170,6 +170,8 @@ pub struct DiffLsp {
     startup_lock: Mutex<()>,
     /// Test hook: spawn this command instead of the real backend for lazy startups.
     command_override: Option<(String, Option<String>)>,
+    /// Repo to `git fetch` in `initialize`, unless `fetchOnStartup` is false.
+    startup_fetch_repo: Option<String>,
     pub diff_map: Arc<Mutex<HashMap<Url, Arc<ParsedDiff>>>>,
     pub root: String, // The project root, without a trailing slash.  ~/diff-lsp for example
     /// How backend locations are mapped back into the diff buffer (initializationOptions.diffLocations).
@@ -232,6 +234,7 @@ impl DiffLsp {
             pending_failures: Mutex::new(vec![]),
             startup_lock: Mutex::new(()),
             command_override: None,
+            startup_fetch_repo: None,
             diff_map: Arc::new(Mutex::new(HashMap::new())),
             root,
             diff_locations_mode: std::sync::Mutex::new(DiffLocationsMode::default()),
@@ -253,6 +256,13 @@ impl DiffLsp {
             failed.extend(failures.iter().map(|f| f.file_type));
         }
         self.pending_failures.try_lock().unwrap().extend(failures);
+        self
+    }
+
+    /// Runs `git fetch origin` in `repo_path` during `initialize`, where the
+    /// editor's `fetchOnStartup` option is first known.
+    pub fn with_startup_fetch(mut self, repo_path: String) -> Self {
+        self.startup_fetch_repo = Some(repo_path);
         self
     }
 
@@ -531,6 +541,12 @@ impl LanguageServer for DiffLsp {
         info!("Diagnostics mode: {:?}", diagnostics_mode);
         if let Ok(mut m) = self.diagnostics_mode.write() {
             *m = diagnostics_mode;
+        }
+        if let Some(repo) = &self.startup_fetch_repo {
+            if fetch_on_startup(params.initialization_options.as_ref()) {
+                // Best effort; failures are logged inside.
+                let _ = fetch_origin_nonblocking(repo);
+            }
         }
         info!("Starting initialize");
         for (file_type, backend) in self.all_backends().await {
