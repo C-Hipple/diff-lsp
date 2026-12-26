@@ -8,6 +8,7 @@ pub mod client;
 pub mod diagnostics;
 pub mod line_index;
 pub mod parsers;
+pub mod project_root;
 pub mod reverse_map;
 pub mod server;
 pub mod symbols;
