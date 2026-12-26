@@ -20,6 +20,7 @@ use std::sync::{Arc, LazyLock};
 use tokio::sync::{Mutex, RwLock};
 
 use crate::backend_config::{split_args, BackendConfig, BackendConfigs};
+use crate::backend_events::{labelled_sender, start_forwarder, BackendEvent, EditorSupport};
 use crate::client;
 use crate::diagnostics::{
     map_diagnostics_for_diff, publish_diagnostics_from_notification, DiagnosticsMode,
@@ -206,11 +207,12 @@ pub struct DiffLsp {
     pub diagnostics: Arc<Mutex<DiagnosticsStore>>,
     /// Which diff lines get diagnostics; set from `initializationOptions.diagnostics`.
     pub diagnostics_mode: Arc<std::sync::RwLock<DiagnosticsMode>>,
-    /// Every backend forwards its notifications here (see
-    /// `ClientForBackendServer::set_notification_handler`).
-    notification_tx: tokio::sync::mpsc::UnboundedSender<Value>,
+    /// What the editor declared in `initialize`; passed on to every backend.
+    editor_support: std::sync::RwLock<EditorSupport>,
+    /// Every backend forwards its notifications here (see `labelled_sender`).
+    notification_tx: tokio::sync::mpsc::UnboundedSender<BackendEvent>,
     /// Taken in `initialized`, when the diagnostics task starts.
-    notification_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Value>>>,
+    notification_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<BackendEvent>>>,
 }
 
 /// Maps the stored backend diagnostics onto each diff buffer (all of them, or
@@ -251,7 +253,8 @@ impl DiffLsp {
     pub fn new(client: Client, backends: BackendsMap, root: String) -> Self {
         let (notification_tx, notification_rx) = tokio::sync::mpsc::unbounded_channel();
         for backend in backends.values() {
-            backend.set_notification_handler(notification_tx.clone());
+            let tx = labelled_sender(&backend.lsp_command, notification_tx.clone());
+            backend.set_notification_handler(tx);
         }
         let backends = Arc::new(RwLock::new(backends));
         let failed_backends = Arc::new(Mutex::new(HashSet::new()));
@@ -272,6 +275,7 @@ impl DiffLsp {
             diff_locations_mode: std::sync::Mutex::new(DiffLocationsMode::default()),
             diagnostics: Arc::new(Mutex::new(DiagnosticsStore::new())),
             diagnostics_mode: Arc::new(std::sync::RwLock::new(DiagnosticsMode::default())),
+            editor_support: std::sync::RwLock::new(EditorSupport::default()),
             notification_tx,
             notification_rx: Mutex::new(Some(notification_rx)),
         };
@@ -337,7 +341,10 @@ impl DiffLsp {
             }
             match spawn_configured_backend(file_type, &self.root, &config) {
                 Ok(backend) => {
-                    backend.set_notification_handler(self.notification_tx.clone());
+                    backend.set_notification_handler(labelled_sender(
+                        &backend.lsp_command,
+                        self.notification_tx.clone(),
+                    ));
                     self.backends
                         .write()
                         .await
@@ -418,8 +425,11 @@ impl DiffLsp {
                 return None;
             }
         };
-        backend.set_notification_handler(self.notification_tx.clone());
-        if let Err(e) = backend.initialize().await {
+        backend.set_notification_handler(labelled_sender(
+            &backend.lsp_command,
+            self.notification_tx.clone(),
+        ));
+        if let Err(e) = backend.initialize_for(&self.editor_support()).await {
             warn!(
                 "Backend {} failed to initialize: {:?}",
                 backend.lsp_command, e
@@ -552,6 +562,13 @@ impl DiffLsp {
         Some(mapper.map_definition_response(resp, mode))
     }
 
+    fn editor_support(&self) -> EditorSupport {
+        self.editor_support
+            .read()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
     fn diagnostics_mode(&self) -> DiagnosticsMode {
         self.diagnostics_mode.read().map(|m| *m).unwrap_or_default()
     }
@@ -571,7 +588,8 @@ impl DiffLsp {
     }
 
     /// Starts the task that stores `publishDiagnostics` from the backends and
-    /// republishes the diff buffers whenever they change.  Runs once.
+    /// republishes the diff buffers whenever they change.  Everything else goes
+    /// to the progress/message forwarder.  Runs once.
     async fn start_diagnostics_task(&self) {
         let Some(mut rx) = self.notification_rx.lock().await.take() else {
             return;
@@ -581,9 +599,15 @@ impl DiffLsp {
         let store = self.diagnostics.clone();
         let mode = self.diagnostics_mode.clone();
         let project_root = self.project_root.clone();
+        let forward_tx = start_forwarder(self.client.clone(), &self.editor_support());
         tokio::spawn(async move {
-            while let Some(msg) = rx.recv().await {
-                let Some(params) = publish_diagnostics_from_notification(&msg) else {
+            while let Some(event) = rx.recv().await {
+                let diagnostics = event
+                    .notification
+                    .as_ref()
+                    .and_then(publish_diagnostics_from_notification);
+                let Some(params) = diagnostics else {
+                    let _ = forward_tx.send(event);
                     continue;
                 };
                 let params = project_root.editor_diagnostics(params);
@@ -711,6 +735,11 @@ impl LanguageServer for DiffLsp {
         if let Ok(mut c) = self.backend_configs.write() {
             *c = configs;
         }
+        let editor_support = EditorSupport::from_capabilities(&params.capabilities);
+        info!("Editor support: {:?}", editor_support);
+        if let Ok(mut s) = self.editor_support.write() {
+            *s = editor_support.clone();
+        }
         info!("Starting initialize");
         self.spawn_startup_backends().await;
         let mut initializing = tokio::task::JoinSet::new();
@@ -719,8 +748,9 @@ impl LanguageServer for DiffLsp {
                 "Diff LSP doing initialize for backend: {:?}",
                 backend.lsp_command
             );
+            let editor_support = editor_support.clone();
             initializing.spawn(async move {
-                let result = backend.initialize().await;
+                let result = backend.initialize_for(&editor_support).await;
                 (file_type, backend, result)
             });
         }

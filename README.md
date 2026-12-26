@@ -128,6 +128,13 @@ Each language's backend can be configured under `backends` in `initializationOpt
 | `enabled` | `false` never starts a backend for the language. |
 
 Options that aren't set keep their defaults; unknown or invalid ones are logged and ignored. `rust-analyzer`'s settings are also sent as its `initializationOptions` unless you set those yourself. Each language has one backend, so for example pyright and ruff can't run side by side.
+## Hover format, progress and messages
+
+These follow what your editor declares in its LSP client capabilities; there is nothing to configure.
+
+- **Hover**: backends are asked for markdown, or for whatever `textDocument.hover.contentFormat` your editor declares (e.g. only `plaintext`).
+- **Progress**: if your editor declares `window.workDoneProgress`, the backends' progress (`rust-analyzer: Indexing`, ...) is forwarded, so you can tell "still indexing" from "no result". It can't be cancelled from the editor.
+- **Messages**: `window/showMessage` from a backend is shown prefixed with the backend's name. `window/logMessage` is only written to `~/.diff-lsp.log`.
 
 ## Initialization file
 

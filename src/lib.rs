@@ -5,6 +5,7 @@ use url::Url;
 use strum_macros::EnumIter;
 
 pub mod backend_config;
+pub mod backend_events;
 pub mod client;
 pub mod diagnostics;
 pub mod documents;
