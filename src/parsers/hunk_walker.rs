@@ -31,11 +31,20 @@ pub(crate) struct WalkedDiff {
 }
 
 /// The relative filename named by a file-section header (`modified   x`,
-/// `new file   x`, `deleted   x`, `diff --git a/x b/x`), or `None` if `line`
-/// isn't one.  A header with no filename (`modified`) yields `""`.
+/// `new file   x`, `deleted   x`, `renamed   x`, `diff --git a/x b/x`), or
+/// `None` if `line` isn't one.  A header with no filename (`modified`) yields
+/// `""`.
+///
+/// Hunks are read against the new version of a file, so a rename is named by
+/// its new path.  Magit writes `renamed    old -> new`, code-review-server
+/// `renamed      new`.
 pub(crate) fn file_header_filename(line: &str) -> Option<&str> {
     if !is_file_header(line) {
         return None;
+    }
+    if let Some(renamed) = line.strip_prefix("renamed ") {
+        let new_name = renamed.rsplit_once(" -> ").map_or(renamed, |(_, new)| new);
+        return Some(new_name.trim());
     }
     let Some(last) = line.split_whitespace().last() else {
         return Some("");
@@ -84,6 +93,13 @@ fn is_review_comment_end(line: &str) -> bool {
     line.starts_with("-------") || line.trim_start().starts_with("└")
 }
 
+/// Whether `line` is git's `\ No newline at end of file`.  It's about the line
+/// above it and isn't in the source.  Every real diff line starts with a
+/// marker, so none can start with a backslash.
+fn is_no_newline_marker(line: &str) -> bool {
+    line.starts_with("\\ ")
+}
+
 pub(crate) fn walk_hunks(source: &str, flavor: &DiffFlavor) -> WalkedDiff {
     let mut diff = WalkedDiff::default();
 
@@ -92,6 +108,8 @@ pub(crate) fn walk_hunks(source: &str, flavor: &DiffFlavor) -> WalkedDiff {
     let mut building_hunk = false;
     let mut hunk_start: u32 = 0; // first source line of the current hunk
     let mut at_source_line: u32 = 0; // offset into the current hunk
+    let mut old_lines_left: u32 = 0; // of the lengths in the hunk's header
+    let mut new_lines_left: u32 = 0;
     let mut in_review = false;
 
     for (i, line) in source.lines().enumerate() {
@@ -123,8 +141,10 @@ pub(crate) fn walk_hunks(source: &str, flavor: &DiffFlavor) -> WalkedDiff {
         if line.starts_with("@@") {
             trace!("({:?}) Parsing Header `{}`", line_num, line);
             match parse_header(line) {
-                Some((_, _, new_start, _)) => {
+                Some((_, old_lines, new_start, new_lines)) => {
                     building_hunk = true;
+                    old_lines_left = old_lines;
+                    new_lines_left = new_lines;
                     hunk_start = new_start;
                     at_source_line = 0;
                 }
@@ -161,7 +181,23 @@ pub(crate) fn walk_hunks(source: &str, flavor: &DiffFlavor) -> WalkedDiff {
         }
 
         if building_hunk {
+            if is_no_newline_marker(line) {
+                continue;
+            }
             let line_type = LineType::from_line(line);
+            // Past the lengths its header gives, a hunk is over: what follows
+            // is a separator or another section of the buffer.
+            let lines_left = match line_type {
+                LineType::Removed => old_lines_left,
+                LineType::Added | LineType::Unmodified => new_lines_left,
+            };
+            if lines_left == 0 {
+                building_hunk = false;
+                continue;
+            }
+            if matches!(line_type, LineType::Removed | LineType::Unmodified) {
+                old_lines_left = old_lines_left.saturating_sub(1);
+            }
             let source_line_number = SourceLineNumber(hunk_start.saturating_add(at_source_line));
             trace!(
                 "({:?}) Adding line @ {:?} `{}`",
@@ -183,6 +219,7 @@ pub(crate) fn walk_hunks(source: &str, flavor: &DiffFlavor) -> WalkedDiff {
 
             if matches!(line_type, LineType::Added | LineType::Unmodified) {
                 at_source_line = at_source_line.saturating_add(1);
+                new_lines_left -= 1;
             }
         }
     }
