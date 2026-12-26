@@ -1,4 +1,4 @@
-use crate::parsers::{code_review::CodeReviewDiff, magit::MagitDiff};
+use crate::parsers::{code_review::CodeReviewDiff, git_diff::GitDiff, magit::MagitDiff};
 use crate::SupportedFileType;
 use chrono::{DateTime, Utc};
 use log::info;
@@ -207,19 +207,41 @@ impl ParsedDiff {
 
 impl Parsable for ParsedDiff {
     fn parse(source: &str) -> Option<ParsedDiff> {
-        if source.contains("Type: code-review") || source.contains("Type: my-code-review") {
+        let buffer_type = buffer_type(source).unwrap_or_default();
+        if buffer_type.starts_with("code-review") || buffer_type.starts_with("my-code-review") {
             // Supports both old (code-review) and new (my-code-review / code-review-server) formats
             CodeReviewDiff::parse(source)
-        } else if source.contains("Type: magit-status") {
+        } else if buffer_type.starts_with("magit-status") {
             MagitDiff::parse(source)
         } else {
-            info!("Warning! Unable to determine buffer type to parse!");
-            None
+            let diff = GitDiff::parse(source);
+            if diff.is_none() {
+                info!("Warning! Unable to determine buffer type to parse!");
+            }
+            diff
         }
     }
 }
 
+/// The value of the `Type:` line in the header block that starts a diff
+/// buffer.  The block runs from the first `Key: value` line, which a title may
+/// precede, to a blank line or the first file; a `Type:` further down is
+/// content.
+fn buffer_type(source: &str) -> Option<&str> {
+    source
+        .lines()
+        .take_while(|line| !is_file_header(line) && !line.starts_with("@@"))
+        .skip_while(|line| !HEADER_LINE_RE.is_match(line))
+        .take_while(|line| !line.trim().is_empty())
+        .find_map(|line| line.strip_prefix("Type:"))
+        .map(str::trim)
+}
+
 pub fn is_file_header(line: &str) -> bool {
+    // git's `new file mode 100644` follows a `diff --git` line and names no file.
+    if line.starts_with("new file mode ") || line.starts_with("deleted file mode ") {
+        return false;
+    }
     // Handle variable whitespace - new code-review-server format uses more spaces
     line.starts_with("modified ")
         || line.starts_with("new file ")
