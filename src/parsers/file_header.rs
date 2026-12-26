@@ -5,6 +5,18 @@
 
 use crate::parsers::utils::is_file_header;
 
+/// The prefixes git puts on the old and new names: the default `a/`, `b/`,
+/// those of `diff.mnemonicPrefix` (`i`ndex, `w`ork tree, `c`ommit, `o`bject)
+/// and of `git diff --no-index` with it. `-R` swaps each pair.
+const PREFIX_PAIRS: [(char, char); 6] = [
+    ('a', 'b'),
+    ('i', 'w'),
+    ('c', 'i'),
+    ('c', 'w'),
+    ('o', 'w'),
+    ('1', '2'),
+];
+
 /// The relative filename named by a file-section header (`modified   x`,
 /// `new file   x`, `deleted   x`, `renamed   x`, `diff --git a/x b/x`), or
 /// `None` if `line` isn't one.  A header with no filename (`modified`) yields
@@ -32,15 +44,15 @@ pub(crate) fn status_filename(kind: &str, rest: &str) -> String {
         _ => rest,
     }
     .trim();
-    match quoted_name(name) {
-        Some((unquoted, "")) => unquoted,
-        _ => name.to_string(),
-    }
+    unquote(name)
 }
 
 /// The new filename in `files`, the `a/x b/x` part of a `diff --git` header.
 pub(crate) fn diff_git_filename(files: &str) -> String {
     let files = files.trim();
+    if let Some(name) = name_from_git_header(files) {
+        return name;
+    }
     let new = new_name(files);
     new.strip_prefix("b/")
         .or_else(|| new.strip_prefix("a/"))
@@ -48,7 +60,8 @@ pub(crate) fn diff_git_filename(files: &str) -> String {
         .to_string()
 }
 
-/// The second of two names separated by a space, either of which can be quoted.
+/// The second of two different names separated by a space, either of which can be
+/// quoted.
 fn new_name(files: &str) -> String {
     if let Some((_, new)) = quoted_name(files) {
         let new = new.trim_start();
@@ -59,19 +72,51 @@ fn new_name(files: &str) -> String {
     if let Some((name, _)) = files.find(" \"").and_then(|i| quoted_name(&files[i + 1..])) {
         return name;
     }
-    // Unless the file was renamed both names are the same, which finds the
-    // separator among any other spaces.
-    let middle = files.len() / 2;
-    if files.as_bytes().get(middle) == Some(&b' ') {
-        let (old, new) = (&files[..middle], &files[middle + 1..]);
-        if old == new || (old.starts_with("a/") && new.starts_with("b/") && old[2..] == new[2..]) {
-            return new.to_string();
-        }
-    }
     if let Some(i) = files.rfind(" b/") {
         return files[i + 1..].to_string();
     }
     files.split_whitespace().last().unwrap_or("").to_string()
+}
+
+/// Strips git's prefixes from an old and a new name. diff.noprefix leaves both
+/// names the same, so a directory called `a` or `b` isn't taken for one.
+pub(crate) fn strip_prefixes<'a>(old: &'a str, new: &'a str) -> (&'a str, &'a str) {
+    let split = |name: &'a str| {
+        let (prefix, rest) = name.split_once('/')?;
+        let mut chars = prefix.chars();
+        Some((chars.next().filter(|_| chars.next().is_none())?, rest))
+    };
+    match (split(old), split(new)) {
+        (Some((p, old_rest)), Some((q, new_rest)))
+            if PREFIX_PAIRS.contains(&(p, q)) || PREFIX_PAIRS.contains(&(q, p)) =>
+        {
+            (old_rest, new_rest)
+        }
+        _ => (old, new),
+    }
+}
+
+/// The name in the `a/x b/x` of a `diff --git` line. `None` if the two names
+/// differ (a rename, which has its own lines): unquoted spaces then leave the
+/// boundary between them ambiguous.
+pub(crate) fn name_from_git_header(names: &str) -> Option<String> {
+    // The names are equally long, quotes and all.
+    let middle = names.len() / 2;
+    if names.as_bytes().get(middle) != Some(&b' ') {
+        return None;
+    }
+    let (old, new) = (unquote(&names[..middle]), unquote(&names[middle + 1..]));
+    let (old, new) = strip_prefixes(&old, &new);
+    (old == new && !new.is_empty()).then(|| new.to_string())
+}
+
+/// Undoes git's quoting of names with special characters: `"b/caf\303\251.go"`
+/// is `b/café.go`.  Other names are returned as they are.
+pub(crate) fn unquote(name: &str) -> String {
+    match quoted_name(name) {
+        Some((unquoted, "")) => unquoted,
+        _ => name.to_string(),
+    }
 }
 
 /// Decodes the C-style quoted name `s` starts with; also returns what follows
@@ -134,6 +179,9 @@ mod tests {
             ("diff --git a/my old.rs b/my new.rs", "my new.rs"),
             ("diff --git my x.rs my x.rs", "my x.rs"),
             ("diff --git x.rs y.rs", "y.rs"),
+            // diff.noprefix and diff.mnemonicPrefix
+            ("diff --git b/x.rs b/x.rs", "b/x.rs"),
+            ("diff --git i/x.rs w/x.rs", "x.rs"),
             (r#"diff --git "a/\303\251.rs" "b/\303\251.rs""#, "é.rs"),
             (r#"diff --git a/old one.rs "b/\303\251 x.rs""#, "é x.rs"),
             (r#"diff --git "a/\303\251.rs" b/new one.rs"#, "new one.rs"),
