@@ -85,6 +85,28 @@ Configure it with `initializationOptions` from your editor:
 Locations outside the project root (std lib, dependencies) and lines that are not shown in the diff (including removed lines) are returned as plain source locations.
 
 Call hierarchy items and workspace symbols always point at the source files, whatever this is set to.
+## Removed lines
+
+Removed (`-`) lines aren't in the files your backends see, so by default hover, definition, type definition and references return nothing on them. To have them answered from the old version of the files:
+
+```json
+{ "removedLines": "base" }
+```
+
+| value    | behaviour |
+|----------|-----------|
+| `off` (default) | Nothing is returned on removed lines. |
+| `base`   | They are looked up in the files as of the commit the diff was made against. |
+
+This costs a **second backend process per language**, started by the first request on a removed line of that language. That request may take some seconds, and return nothing if the project is still loading after about 8. The second backend gets the base text of the diff's files (from `git`, no fetch or checkout) in memory, on top of the files on disk. Its diagnostics are ignored.
+
+The base commit is the merge base of the PR's branches (the `Refs:` header) or, without that header, `HEAD` (for uncommitted changes) or its merge base with origin's default branch. It's only used for the files whose removed and unmodified lines it has at the diff's line numbers. If there are none, e.g. because the branches haven't been fetched yet, nothing is returned.
+
+Locations that come back are never old line numbers:
+
+- a removed line is returned as its line in the diff buffer (or left out with `"diffLocations": "off"`);
+- another line of a file in the diff is returned in the diff buffer if it's shown there, and at its current line in the file on disk, as `diffLocations` says. It's left out if the file on disk doesn't have that line there;
+- locations in files that aren't in the diff are returned unchanged.
 
 ## Backend startup
 

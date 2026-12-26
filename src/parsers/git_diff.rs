@@ -23,6 +23,7 @@ pub struct GitDiff {
     pub lines_map: HashMap<InputLineNumber, (String, DiffLine)>,
     pub total_lines: usize,
     sections: Vec<DiffSection>,
+    old_lines: HashMap<InputLineNumber, SourceLineNumber>,
 }
 
 impl Parsable for GitDiff {
@@ -47,6 +48,7 @@ impl Parsable for GitDiff {
             total_lines: diff.total_lines,
             marker_width: 1,
             sections: diff.sections,
+            old_lines: diff.old_lines,
         })
     }
 }
@@ -57,6 +59,7 @@ struct Hunk {
     old_left: u32,
     new_left: u32,
     at_source_line: u32,
+    at_old_line: u32,
 }
 
 impl Hunk {
@@ -119,6 +122,13 @@ impl GitDiff {
                 if let Some(line_type) = hunk.take(line) {
                     if line_type != LineType::Removed {
                         hunk.at_source_line = hunk.at_source_line.saturating_add(1);
+                    }
+                    if line_type != LineType::Added {
+                        diff.old_lines.insert(
+                            InputLineNumber::new(line_num),
+                            SourceLineNumber(hunk.at_old_line),
+                        );
+                        hunk.at_old_line = hunk.at_old_line.saturating_add(1);
                     }
                     diff.lines_map.insert(
                         InputLineNumber::new(line_num),
@@ -188,7 +198,8 @@ impl GitDiff {
                 diff.sections
                     .push(DiffSection::new(SectionKind::Hunk, line_num));
                 hunk = match parse_header(line) {
-                    Some((_, old_left, at_source_line, new_left)) => Hunk {
+                    Some((at_old_line, old_left, at_source_line, new_left)) => Hunk {
+                        at_old_line,
                         old_left,
                         new_left,
                         at_source_line,
