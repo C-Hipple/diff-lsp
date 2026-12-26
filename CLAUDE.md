@@ -34,6 +34,8 @@ diff-lsp is a **middleware LSP server** written in Rust. It sits between a text 
 - **`src/lifecycle.rs`** — Backend crash handling (`BackendExits`), stopping backends, and ending diff-lsp on `exit` / closed stdin (`StopSignal`).
 - **`src/documents.rs`** — `OpenDocuments`, one per backend process: which source files are open there and their last-sent text. Works out the `didOpen`/`didChange`/`didSave`/`didClose` needed to match the open diff buffers.
 - **`src/backend_events.rs`** — Relays backend `$/progress` and `window/showMessage` to the editor under fresh progress tokens; `EditorSupport` (hover format, progress) decides what is declared to backends.
+- **`src/checkout.rs`** — Compares diff lines with the files on disk, so positions in a different checkout aren't looked up or mapped back.
+- **`src/hover.rs`** — Maps a hover's `range` to the diff buffer.
 - **`src/lib.rs`** — `SupportedFileType` enum (Rust/Go/Python/TypeScript), file-type-to-LSP-command mapping.
 - **`src/main.rs`** — Entry point. Reads init params from `/tmp/diff_lsp_*` tempfile, detects languages, starts the server; backend LSPs are spawned in `initialize`, once their configuration is known.
 

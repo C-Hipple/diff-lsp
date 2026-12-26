@@ -148,7 +148,11 @@ A root that is, or is under, a symlink (such as `/tmp` on macOS) is resolved bef
 
 ## Worktree Integration
 
-`diff-lsp` supports an optional `Worktree:` parameter in its initialization tempfile. If provided, `diff-lsp` will attempt to start backend LSP clients in the specified subfolder. This is useful for monorepos or when working in a specific part of a large project. If the worktree subfolder does not exist, it gracefully falls back to the project root.
+`diff-lsp` supports an optional `Worktree:` parameter in its initialization tempfile. If provided, `diff-lsp` will attempt to start backend LSP clients in the specified subfolder. This is useful for monorepos or when working in a specific part of a large project. If the worktree subfolder does not exist, it falls back to the project root and shows a warning.
+
+## When the checkout isn't the diff
+
+Backends answer about the files on disk under the worktree (or root), so those need to be the version the diff shows. diff-lsp compares each diff line with the file before using it, ignoring differences in whitespace. Where the text differs, or the file or line doesn't exist, requests return nothing and diagnostics, symbols and diff locations are left out. The first such request shows a warning naming the file and the directory in use; it is shown once each time the diff buffer is opened or refreshed.
 
 ## Document Symbols (imenu / breadcrumb)
 

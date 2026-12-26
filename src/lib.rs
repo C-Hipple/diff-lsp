@@ -6,9 +6,13 @@ use strum_macros::EnumIter;
 
 pub mod backend_config;
 pub mod backend_events;
+pub mod checkout;
+pub mod client;
 pub mod client;
 pub mod diagnostics;
+pub mod diagnostics;
 pub mod documents;
+pub mod hover;
 pub mod lifecycle;
 pub mod line_index;
 pub mod parsers;
