@@ -80,6 +80,35 @@ If a backend binary is missing (e.g. `pylsp` isn't installed) or fails to initia
 
 Hover, definition, type definition and references return an empty result (not an error) on lines that don't map to source, like headers, comments and blank lines.
 
+## Backend configuration
+
+Each language's backend can be configured under `backends` in `initializationOptions`. The keys are `rust`, `go`, `python`, `typescript`, `javascript`, `c`, `cpp`, `java`, `ruby` and `haskell`:
+
+```json
+{
+  "backends": {
+    "python": {
+      "command": "pyright-langserver",
+      "args": ["--stdio"],
+      "settings": { "python": { "analysis": { "typeCheckingMode": "strict" } } }
+    },
+    "go": { "settings": { "gopls": { "staticcheck": true } } },
+    "rust": { "settings": { "rust-analyzer": { "cargo": { "features": "all" } } } },
+    "ruby": { "enabled": false }
+  }
+}
+```
+
+| option | meaning |
+|--------|---------|
+| `command` | Program to run: a name on `PATH` or an absolute path (`~` is expanded). |
+| `args` | Array of arguments. Replaces the default ones, so set it along with `command` when switching to a different server. |
+| `initializationOptions` | Sent to the backend as is when it starts. |
+| `settings` | The backend's settings as a nested object, including the server's own section name (`gopls`, `rust-analyzer`, `python`, `pylsp`, ...). |
+| `enabled` | `false` never starts a backend for the language. |
+
+Options that aren't set keep their defaults; unknown or invalid ones are logged and ignored. `rust-analyzer`'s settings are also sent as its `initializationOptions` unless you set those yourself. Each language has one backend, so for example pyright and ruff can't run side by side.
+
 ## Initialization file
 
 diff-lsp reads its context (`Root:`, optional `Worktree:`, and the diff) from an initialization file. It looks for one in this order:

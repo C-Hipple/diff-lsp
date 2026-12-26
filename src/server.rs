@@ -19,6 +19,7 @@ use anyhow::{anyhow, Result};
 use std::sync::{Arc, LazyLock};
 use tokio::sync::{Mutex, RwLock};
 
+use crate::backend_config::{split_args, BackendConfig, BackendConfigs};
 use crate::client;
 use crate::diagnostics::{
     map_diagnostics_for_diff, publish_diagnostics_from_notification, DiagnosticsMode,
@@ -61,16 +62,37 @@ pub fn spawn_backend(
     dir: &str,
     command_override: Option<(String, Option<String>)>,
 ) -> std::result::Result<client::ClientForBackendServer, BackendFailure> {
-    let (command, args) = command_override.unwrap_or_else(|| get_lsp_for_file_type(file_type));
+    let mut config = BackendConfig::default();
+    if let Some((command, args)) = command_override {
+        config.command = Some(command);
+        config.args = Some(split_args(args));
+    }
+    spawn_configured_backend(file_type, dir, &config)
+}
+
+/// Like [`spawn_backend`], with the user's configuration for the language.
+pub fn spawn_configured_backend(
+    file_type: SupportedFileType,
+    dir: &str,
+    config: &BackendConfig,
+) -> std::result::Result<client::ClientForBackendServer, BackendFailure> {
+    let (command, args) = config.command_line(file_type);
     info!("Starting client for server: {:?} in dir {:?}", command, dir);
-    client::ClientForBackendServer::new(command.clone(), args, dir).map_err(|e| {
-        warn!("Failed to start {} for {:?}: {:?}", command, file_type, e);
-        BackendFailure {
-            file_type,
-            command,
-            reason: "not found".to_string(),
-        }
-    })
+    client::ClientForBackendServer::spawn(command.clone(), &args, dir)
+        .map(|backend| {
+            backend.with_configuration(
+                config.initialization_options_for(file_type),
+                config.settings.clone(),
+            )
+        })
+        .map_err(|e| {
+            warn!("Failed to start {} for {:?}: {:?}", command, file_type, e);
+            BackendFailure {
+                file_type,
+                command,
+                reason: "not found".to_string(),
+            }
+        })
 }
 
 /// Spawns a backend for each of `active_langs`.  A backend that fails to spawn
@@ -170,6 +192,10 @@ pub struct DiffLsp {
     startup_lock: Mutex<()>,
     /// Test hook: spawn this command instead of the real backend for lazy startups.
     command_override: Option<(String, Option<String>)>,
+    /// Languages whose backend is started in `initialize`, once its configuration is known.
+    startup_langs: Vec<SupportedFileType>,
+    /// Set from `initializationOptions.backends`.
+    backend_configs: std::sync::RwLock<BackendConfigs>,
     pub diff_map: Arc<Mutex<HashMap<Url, Arc<ParsedDiff>>>>,
     pub root: String, // The project root, without a trailing slash.  ~/diff-lsp for example
     /// How backend locations are mapped back into the diff buffer (initializationOptions.diffLocations).
@@ -232,6 +258,8 @@ impl DiffLsp {
             pending_failures: Mutex::new(vec![]),
             startup_lock: Mutex::new(()),
             command_override: None,
+            startup_langs: vec![],
+            backend_configs: std::sync::RwLock::new(BackendConfigs::default()),
             diff_map: Arc::new(Mutex::new(HashMap::new())),
             root,
             diff_locations_mode: std::sync::Mutex::new(DiffLocationsMode::default()),
@@ -244,19 +272,14 @@ impl DiffLsp {
         server
     }
 
-    /// Records backends that failed to start before the server was created
-    /// (see [`create_backends_map`]).  They are reported to the user once the
-    /// client is initialized and are not retried.
-    pub fn with_backend_failures(self, failures: Vec<BackendFailure>) -> Self {
-        {
-            let mut failed = self.failed_backends.try_lock().unwrap();
-            failed.extend(failures.iter().map(|f| f.file_type));
-        }
-        self.pending_failures.try_lock().unwrap().extend(failures);
+    /// Starts the backends for `langs` during `initialize`.  Failures are
+    /// reported once the client is initialized and are not retried.
+    pub fn with_startup_languages(mut self, langs: Vec<SupportedFileType>) -> Self {
+        self.startup_langs = langs;
         self
     }
 
-    /// Test hook: use `command` (with optional args) for every lazily started backend.
+    /// Test hook: use `command` (with optional args) for every backend we start.
     pub fn with_command_override(mut self, command: String, args: Option<String>) -> Self {
         self.command_override = Some((command, args));
         self
@@ -265,6 +288,50 @@ impl DiffLsp {
     /// Returns true if the backend for this file type has failed and is disabled.
     pub async fn backend_failed(&self, file_type: SupportedFileType) -> bool {
         self.failed_backends.lock().await.contains(&file_type)
+    }
+
+    fn backend_config(&self, file_type: SupportedFileType) -> BackendConfig {
+        let mut config = self
+            .backend_configs
+            .read()
+            .map(|configs| configs.get(file_type))
+            .unwrap_or_default();
+        if let Some((command, args)) = self.command_override.clone() {
+            config.command = Some(command);
+            config.args = Some(split_args(args));
+        }
+        config
+    }
+
+    /// Remembers a failure from before the client is ready for showMessage;
+    /// `initialized` reports it.
+    async fn defer_failure(&self, failure: BackendFailure) {
+        self.failed_backends.lock().await.insert(failure.file_type);
+        self.pending_failures.lock().await.push(failure);
+    }
+
+    /// Spawns the backends for the startup languages, without initializing them.
+    async fn spawn_startup_backends(&self) {
+        for file_type in self.startup_langs.iter().copied().unique() {
+            let config = self.backend_config(file_type);
+            if config.disabled {
+                info!("Backend for {:?} is disabled", file_type);
+                continue;
+            }
+            if self.get_backend(file_type).await.is_some() {
+                continue;
+            }
+            match spawn_configured_backend(file_type, &self.root, &config) {
+                Ok(backend) => {
+                    backend.set_notification_handler(self.notification_tx.clone());
+                    self.backends
+                        .write()
+                        .await
+                        .insert(file_type, Arc::new(backend));
+                }
+                Err(failure) => self.defer_failure(failure).await,
+            }
+        }
     }
 
     async fn get_backend(&self, file_type: SupportedFileType) -> Option<BackendHandle> {
@@ -298,6 +365,11 @@ impl DiffLsp {
         if self.backend_failed(file_type).await {
             return None;
         }
+        let config = self.backend_config(file_type);
+        if config.disabled {
+            debug!("Backend for {:?} is disabled", file_type);
+            return None;
+        }
 
         let _guard = self.startup_lock.lock().await;
         // Re-check: another task may have started it while we waited.
@@ -309,7 +381,7 @@ impl DiffLsp {
         }
 
         info!("Lazily starting backend for {:?}", file_type);
-        let backend = match spawn_backend(file_type, &self.root, self.command_override.clone()) {
+        let backend = match spawn_configured_backend(file_type, &self.root, &config) {
             Ok(b) => b,
             Err(failure) => {
                 self.report_failure(failure).await;
@@ -532,25 +604,40 @@ impl LanguageServer for DiffLsp {
         if let Ok(mut m) = self.diagnostics_mode.write() {
             *m = diagnostics_mode;
         }
+        let configs =
+            BackendConfigs::from_initialization_options(params.initialization_options.as_ref());
+        if let Ok(mut c) = self.backend_configs.write() {
+            *c = configs;
+        }
         info!("Starting initialize");
+        self.spawn_startup_backends().await;
+        let mut initializing = tokio::task::JoinSet::new();
         for (file_type, backend) in self.all_backends().await {
             info!(
                 "Diff LSP doing initialize for backend: {:?}",
                 backend.lsp_command
             );
-            if let Err(e) = backend.initialize().await {
+            initializing.spawn(async move {
+                let result = backend.initialize().await;
+                (file_type, backend, result)
+            });
+        }
+        while let Some(joined) = initializing.join_next().await {
+            let Ok((file_type, backend, result)) = joined else {
+                continue;
+            };
+            if let Err(e) = result {
                 warn!(
                     "Backend {} failed to initialize: {}",
                     backend.lsp_command, e
                 );
                 self.backends.write().await.remove(&file_type);
-                self.failed_backends.lock().await.insert(file_type);
-                // The client isn't ready for showMessage until `initialized`.
-                self.pending_failures.lock().await.push(BackendFailure {
+                self.defer_failure(BackendFailure {
                     file_type,
                     command: backend.lsp_command.clone(),
                     reason: "failed to initialize".to_string(),
-                });
+                })
+                .await;
             }
         }
 

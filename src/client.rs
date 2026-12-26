@@ -17,7 +17,7 @@ use std::fs::canonicalize;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -31,6 +31,8 @@ use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tower_lsp::lsp_types::request::{GotoTypeDefinitionParams, GotoTypeDefinitionResponse};
 use tower_lsp::lsp_types::*;
+
+use crate::backend_config::{configuration_result, split_args};
 
 const HEADER_CONTENT_LENGTH: &str = "content-length";
 const HEADER_CONTENT_TYPE: &str = "content-type";
@@ -50,6 +52,8 @@ struct Shared {
     pending: StdMutex<PendingMap>,
     next_id: AtomicI64,
     notification_tx: StdMutex<Option<mpsc::UnboundedSender<Value>>>,
+    /// What `workspace/configuration` requests are answered from.
+    settings: OnceLock<Value>,
 }
 
 impl Shared {
@@ -90,7 +94,8 @@ impl Shared {
             }
             // Server -> client request; must be answered or some servers stall.
             (Some(method), Some(id)) => {
-                let reply = reply_to_server_request(&method, msg.get("params"), id);
+                let reply =
+                    reply_to_server_request(&method, msg.get("params"), id, self.settings.get());
                 debug!("[{}] answering server request {}", self.name, method);
                 if let Err(e) = self.write_value(&reply).await {
                     warn!("[{}] failed to answer {}: {}", self.name, method, e);
@@ -115,15 +120,15 @@ impl Shared {
 }
 
 /// Build the response to a request the backend sent to us.
-pub fn reply_to_server_request(method: &str, params: Option<&Value>, id: Value) -> Value {
+pub fn reply_to_server_request(
+    method: &str,
+    params: Option<&Value>,
+    id: Value,
+    settings: Option<&Value>,
+) -> Value {
     match method {
         "workspace/configuration" => {
-            let n = params
-                .and_then(|p| p.get("items"))
-                .and_then(Value::as_array)
-                .map(|a| a.len())
-                .unwrap_or(0);
-            json!({"jsonrpc": "2.0", "id": id, "result": vec![Value::Null; n]})
+            json!({"jsonrpc": "2.0", "id": id, "result": configuration_result(settings, params)})
         }
         // Everything else (workDoneProgress/create, register/unregisterCapability,
         // showMessageRequest, the */refresh requests, ...) gets a null result:
@@ -160,6 +165,7 @@ pub struct ClientForBackendServer {
     pub lsp_command: String,
     path: Option<PathBuf>,
     process_id: Option<u32>,
+    initialization_options: Option<Value>,
     shared: Arc<Shared>,
     // Held so the child is killed when the client is dropped.
     _child: Option<Child>,
@@ -175,11 +181,9 @@ impl std::fmt::Debug for ClientForBackendServer {
     }
 }
 
-fn start_server(command: &str, args: Option<String>, dir: &str) -> Result<Child> {
-    let mut process = Command::new(command);
-    if let Some(args_val) = args {
-        process.args(args_val.split_whitespace());
-    }
+fn start_server(command: &str, args: &[String], dir: &str) -> Result<Child> {
+    let mut process = Command::new(expanduser(command).unwrap_or_else(|_| PathBuf::from(command)));
+    process.args(args);
     let expanded_dir = expanduser(dir)?;
     process
         .current_dir(canonicalize(expanded_dir)?)
@@ -192,9 +196,14 @@ fn start_server(command: &str, args: Option<String>, dir: &str) -> Result<Child>
 }
 
 impl ClientForBackendServer {
+    /// [`spawn`](Self::spawn) with the arguments in one whitespace-separated string.
+    pub fn new(command: String, args: Option<String>, directory: &str) -> Result<Self> {
+        Self::spawn(command, &split_args(args), directory)
+    }
+
     /// Spawn the backend process and start its reader/stderr tasks.
     /// Must be called from within a tokio runtime.
-    pub fn new(command: String, args: Option<String>, directory: &str) -> Result<Self> {
+    pub fn spawn(command: String, args: &[String], directory: &str) -> Result<Self> {
         let mut child = start_server(&command, args, directory)?;
         let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
@@ -226,15 +235,31 @@ impl ClientForBackendServer {
             pending: StdMutex::new(HashMap::new()),
             next_id: AtomicI64::new(1),
             notification_tx: StdMutex::new(None),
+            settings: OnceLock::new(),
         });
         tokio::spawn(reader_loop(shared.clone(), BufReader::new(reader)));
         ClientForBackendServer {
             lsp_command: name,
             path: None,
             process_id: None,
+            initialization_options: None,
             shared,
             _child: None,
         }
+    }
+
+    /// Sets the `initializationOptions` and settings for this backend.  Call it
+    /// before `initialize`.
+    pub fn with_configuration(
+        mut self,
+        initialization_options: Option<Value>,
+        settings: Option<Value>,
+    ) -> Self {
+        self.initialization_options = initialization_options;
+        if let Some(settings) = settings {
+            let _ = self.shared.settings.set(settings);
+        }
+        self
     }
 
     /// Hook point: every notification from the backend (e.g. publishDiagnostics)
@@ -270,9 +295,18 @@ impl ClientForBackendServer {
             process_id: Some(std::process::id()),
             root_path,
             root_uri,
-            initialization_options: None,
+            initialization_options: self.initialization_options.clone(),
             capabilities: ClientCapabilities {
-                workspace: None,
+                // Only offered when there's something to answer with.
+                workspace: self
+                    .shared
+                    .settings
+                    .get()
+                    .map(|_| WorkspaceClientCapabilities {
+                        configuration: Some(true),
+                        did_change_configuration: Some(Default::default()),
+                        ..Default::default()
+                    }),
                 text_document: Some(TextDocumentClientCapabilities {
                     hover: Some(HoverClientCapabilities::default()),
                     references: None,
@@ -303,6 +337,17 @@ impl ClientForBackendServer {
     pub async fn initialized(&self) {
         if let Err(e) = self.notify("initialized", InitializedParams {}).await {
             warn!("[{}] failed to send initialized: {}", self.lsp_command, e);
+        }
+        // Some servers (pylsp, typescript-language-server) only take settings
+        // from this; others ask for them with workspace/configuration.
+        if let Some(settings) = self.shared.settings.get() {
+            let params = json!({ "settings": settings });
+            if let Err(e) = self
+                .notify("workspace/didChangeConfiguration", params)
+                .await
+            {
+                warn!("[{}] failed to send settings: {}", self.lsp_command, e);
+            }
         }
     }
 
@@ -551,14 +596,15 @@ mod tests {
             "workspace/configuration",
             Some(&json!({"items": [{"section": "a"}, {"section": "b"}]})),
             json!(7),
+            None,
         );
         assert_eq!(
             r,
             json!({"jsonrpc": "2.0", "id": 7, "result": [null, null]})
         );
-        let r = reply_to_server_request("client/registerCapability", None, json!("s"));
+        let r = reply_to_server_request("client/registerCapability", None, json!("s"), None);
         assert_eq!(r, json!({"jsonrpc": "2.0", "id": "s", "result": null}));
-        let r = reply_to_server_request("made/up", None, json!(1));
+        let r = reply_to_server_request("made/up", None, json!(1), None);
         assert_eq!(r, json!({"jsonrpc": "2.0", "id": 1, "result": null}));
     }
 
