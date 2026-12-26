@@ -401,9 +401,17 @@ async fn test_progress_ends_when_the_backend_dies() {
     let token = editor.accept_create().await;
     editor.expect_progress(&token).await;
     drop(backend);
+    // A message about the crash may come first.
+    let end = loop {
+        let msg = editor.recv().await;
+        if msg["method"] != "window/showMessage" {
+            break msg;
+        }
+    };
+    assert_eq!(end["method"], "$/progress", "{end}");
     assert_eq!(
-        editor.expect_progress(&token).await,
-        json!({"kind": "end", "message": "ra stopped"})
+        end["params"],
+        json!({"token": token, "value": {"kind": "end", "message": "ra stopped"}})
     );
 }
 

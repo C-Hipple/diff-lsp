@@ -8,7 +8,9 @@
 //! stays in the path they opened.  Only the root is resolved; diffs name files
 //! by their path in the repository, which git doesn't follow symlinks for.
 
+use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 use log::warn;
 use tower_lsp::lsp_types::{
@@ -17,16 +19,24 @@ use tower_lsp::lsp_types::{
 
 use crate::uri_from_relative_filename;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Fixed at startup when it comes from an init file, or by `initialize` when it
+/// comes from the client.  Derefs to the given root.
+#[derive(Debug, Clone)]
 pub struct ProjectRoot {
+    startup: Resolved,
+    client: OnceLock<Resolved>,
+}
+
+#[derive(Debug, Clone)]
+struct Resolved {
     given: String,
     backend: String,
 }
 
-impl ProjectRoot {
+impl Resolved {
     /// Resolves symlinks anywhere in `given`.  A root that can't be resolved
     /// (it doesn't exist) is used as is.
-    pub fn new(given: &str) -> Self {
+    fn new(given: &str) -> Self {
         let backend = std::fs::canonicalize(given)
             .ok()
             .and_then(|p| p.into_os_string().into_string().ok())
@@ -34,23 +44,51 @@ impl ProjectRoot {
                 warn!("Can't resolve project root {:?}, using it as is", given);
                 given.to_string()
             });
-        ProjectRoot {
+        Resolved {
             given: given.to_string(),
             backend,
         }
     }
+}
+
+impl Deref for ProjectRoot {
+    type Target = String;
+
+    fn deref(&self) -> &String {
+        &self.current().given
+    }
+}
+
+impl ProjectRoot {
+    pub fn new(given: &str) -> Self {
+        ProjectRoot {
+            startup: Resolved::new(given),
+            client: OnceLock::new(),
+        }
+    }
+
+    /// Replaces the startup root.  Only the first call has an effect.
+    pub fn set_from_client(&self, root: String) {
+        if self.client.set(Resolved::new(&root)).is_err() {
+            warn!("The project root is already set");
+        }
+    }
+
+    fn current(&self) -> &Resolved {
+        self.client.get().unwrap_or(&self.startup)
+    }
 
     pub fn given(&self) -> &str {
-        &self.given
+        &self.current().given
     }
 
     pub fn backend(&self) -> &str {
-        &self.backend
+        &self.current().backend
     }
 
     /// The URI backends know a file by, given its path relative to the root.
     pub fn backend_uri(&self, rel_filename: &str) -> Option<Url> {
-        uri_from_relative_filename(self.backend.clone(), rel_filename)
+        uri_from_relative_filename(self.backend().to_string(), rel_filename)
     }
 
     /// The editor's URI for a backend's `uri`.  Files outside the project keep
@@ -66,15 +104,15 @@ impl ProjectRoot {
         uri.to_file_path()
             .ok()
             .and_then(|path| {
-                let rel = path.strip_prefix(&self.given).ok()?;
-                Url::from_file_path(Path::new(&self.backend).join(rel)).ok()
+                let rel = path.strip_prefix(self.given()).ok()?;
+                Url::from_file_path(Path::new(self.backend()).join(rel)).ok()
             })
             .unwrap_or(uri)
     }
 
     fn editor_path(&self, uri: &Url) -> Option<PathBuf> {
-        let given = Path::new(&self.given);
-        if given == Path::new(&self.backend)
+        let given = Path::new(self.given());
+        if given == Path::new(self.backend())
             || !given.is_absolute()
             || given.components().any(|c| c == Component::ParentDir)
             || uri.scheme() != "file"
@@ -82,7 +120,7 @@ impl ProjectRoot {
             return None;
         }
         let path = uri.to_file_path().ok()?;
-        Some(given.join(path.strip_prefix(&self.backend).ok()?))
+        Some(given.join(path.strip_prefix(self.backend()).ok()?))
     }
 
     pub fn editor_locations(&self, locs: Vec<Location>) -> Vec<Location> {

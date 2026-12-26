@@ -27,6 +27,7 @@ use crate::backend_config::BackendConfigs;
 use crate::backend_events::EditorSupport;
 use crate::client::ClientForBackendServer;
 use crate::parsers::utils::{delta_marker_width, InputLineNumber, LineType, ParsedDiff};
+use crate::project_root::ProjectRoot;
 use crate::reverse_map::DiffLocationsMode;
 use crate::server::spawn_configured_backend;
 use crate::SupportedFileType;
@@ -179,7 +180,7 @@ type LoadedDiff = (Arc<ParsedDiff>, Option<Arc<OldDiff>>);
 /// The old side of the diffs in one project root.
 pub struct OldSide {
     client: Client,
-    root: String,
+    root: Arc<ProjectRoot>,
     mode: StdMutex<RemovedLinesMode>,
     /// Same as for the normal backends.
     config: StdMutex<(BackendConfigs, EditorSupport)>,
@@ -198,13 +199,7 @@ impl std::fmt::Debug for OldSide {
 }
 
 impl OldSide {
-    pub fn new(client: Client, root: String) -> Self {
-        // Backends get the canonical root (see `ClientForBackendServer::new`),
-        // and only see an open document as theirs if its path matches.
-        let root = std::fs::canonicalize(&root)
-            .ok()
-            .and_then(|p| p.into_os_string().into_string().ok())
-            .unwrap_or(root);
+    pub fn new(client: Client, root: Arc<ProjectRoot>) -> Self {
         OldSide {
             client,
             root,
@@ -314,7 +309,7 @@ impl OldSide {
                 return old.clone();
             }
         }
-        let old = tokio::time::timeout(GIT_TIMEOUT, load_old_diff(&self.root, &diff))
+        let old = tokio::time::timeout(GIT_TIMEOUT, load_old_diff(self.root.backend(), &diff))
             .await
             .unwrap_or_else(|_| {
                 warn!("Reading the old side of {} from git timed out", uri);
@@ -376,7 +371,7 @@ impl OldSide {
             return None;
         }
         info!("Starting old-side backend for {:?}", file_type);
-        let error = match spawn_configured_backend(file_type, &self.root, &config) {
+        let error = match spawn_configured_backend(file_type, self.root.backend(), &config) {
             Ok(client) => match client.initialize_for(&editor).await {
                 Ok(_) => {
                     client.initialized().await;

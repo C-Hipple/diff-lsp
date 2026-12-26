@@ -23,7 +23,7 @@ Allows your editor to use the following lsp capabilities in diffs
 
 Finding the references for a code-review by calling out to rust-analyzer.
 
-`diff-lsp` mostly follows the standard language-server protocol, so you can configure your clients to use this LSP server.  However, diff-lsp typically works on ephemeral buffers (such as git-status or code reviews), and LSP is a file-based protocol.  This means that for usage in these buffers, some client modifications are required.
+`diff-lsp` mostly follows the standard language-server protocol, so you can configure your clients to use this LSP server.  However, diff-lsp typically works on ephemeral buffers (such as git-status or code reviews), and LSP is a file-based protocol.  This means that for usage in these buffers, some client modifications are required.  See [Using a standard LSP client](#using-a-standard-lsp-client) for what a client has to send.
 
 
 See [Documentation](https://diff-lsp.readthedocs.io/en/latest/) for full docs
@@ -165,13 +165,33 @@ These follow what your editor declares in its LSP client capabilities; there is 
 - **Progress**: if your editor declares `window.workDoneProgress`, the backends' progress (`rust-analyzer: Indexing`, ...) is forwarded, so you can tell "still indexing" from "no result". It can't be cancelled from the editor.
 - **Messages**: `window/showMessage` from a backend is shown prefixed with the backend's name. `window/logMessage` is only written to `~/.diff-lsp.log`.
 
+## Using a standard LSP client
+
+A client that follows the LSP spec needs no initialization file. Set `positions` to `"lsp"`:
+
+```json
+{ "positions": "lsp", "diffType": "code-review" }
+```
+
+- The project root is `rootUri` (else the first workspace folder, else `rootPath`). To use a worktree, make it the root.
+- The diff is the text sent in `textDocument/didOpen`, kept up to date by full-text `didChange`. The document doesn't have to be a file.
+- Backends start on demand for the languages in the diff.
+- `diffType` (`"code-review"`, `"my-code-review"` or `"magit-status"`) says how to read text that has no `Type:` header. The document's `languageId` can be one of these instead, and wins over the option.
+
+| `positions` | behaviour |
+|-------------|-----------|
+| `legacy` (default) | Line numbers in requests and results are 1-based lines of the initialization file, headers included. |
+| `lsp` | Line numbers are 0-based lines of the document text the client sent, as the spec says. The document's file is never read, and an initialization file that wasn't named explicitly is ignored. An explicit one still sets the root. |
+
 ## Initialization file
 
-diff-lsp reads its context (`Root:`, optional `Worktree:`, and the diff) from an initialization file. It looks for one in this order:
+Clients that don't use `"positions": "lsp"` give diff-lsp its context (`Root:`, optional `Worktree:`, and the diff) in an initialization file. diff-lsp looks for one in this order:
 
 1. A path on the command line: `diff-lsp --init <path>`, `--init=<path>`, or a bare `diff-lsp <path>` (`--init` wins if both are given)
 2. The `DIFF_LSP_INIT_FILE` environment variable
-3. The newest `diff_lsp_*` file in the system temp dir (`$TMPDIR`, as used by Emacs on macOS) or `/tmp`
+3. The newest `diff_lsp_*` file in the system temp dir (`$TMPDIR`, as used by Emacs on macOS) or `/tmp`. It may be left over from another session, so it is skipped with `"positions": "lsp"`
+
+If there is none, the root and the diff come from the client as described above, whatever `positions` is.
 
 A root that is, or is under, a symlink (such as `/tmp` on macOS) is resolved before it's sent to the backends, which only recognise files by their real path. Results come back under the root you gave, so you stay in the path you opened; files outside the project keep the path the backend reports.
 
