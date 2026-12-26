@@ -17,7 +17,7 @@ use tower_lsp::lsp_types::{
     DocumentSymbol, DocumentSymbolResponse, Position, Range, SymbolInformation, SymbolKind,
 };
 
-use crate::line_index::{build_file_indexes, FileIndex};
+pub use crate::line_index::{build_file_indexes, FileIndex};
 use crate::parsers::utils::ParsedDiff;
 
 /// Translates a backend (source file) range into diff buffer coordinates.
