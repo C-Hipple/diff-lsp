@@ -24,6 +24,7 @@ use crate::diagnostics::{
     map_diagnostics_for_diff, publish_diagnostics_from_notification, DiagnosticsMode,
     DiagnosticsStore,
 };
+use crate::old_side::{OldSide, OldSideQuery, RemovedLinesMode};
 use crate::reverse_map::{DiffLocationMapper, DiffLocationsMode, ReverseIndex};
 use crate::symbols;
 use crate::utils::{fetch_origin_nonblocking, get_unique_elements};
@@ -183,6 +184,8 @@ pub struct DiffLsp {
     notification_tx: tokio::sync::mpsc::UnboundedSender<Value>,
     /// Taken in `initialized`, when the diagnostics task starts.
     notification_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Value>>>,
+    /// Answers requests on removed lines (initializationOptions.removedLines).
+    pub old_side: Arc<OldSide>,
 }
 
 /// Maps the stored backend diagnostics onto each diff buffer (all of them, or
@@ -225,6 +228,7 @@ impl DiffLsp {
         for backend in backends.values() {
             backend.set_notification_handler(notification_tx.clone());
         }
+        let old_side = Arc::new(OldSide::new(client.clone(), root.clone()));
         let server = DiffLsp {
             client,
             backends: RwLock::new(backends),
@@ -239,6 +243,7 @@ impl DiffLsp {
             diagnostics_mode: Arc::new(std::sync::RwLock::new(DiagnosticsMode::default())),
             notification_tx,
             notification_rx: Mutex::new(Some(notification_rx)),
+            old_side,
         };
         info!("Starting server: {:?}", server);
         server
@@ -401,6 +406,18 @@ impl DiffLsp {
         Some((backend, mapped, source_map))
     }
 
+    /// The old-side query for a position on a removed line; `None` for any
+    /// other line, or when it can't be answered.
+    async fn old_side_query(&self, params: &TextDocumentPositionParams) -> Option<OldSideQuery> {
+        if self.old_side.mode() == RemovedLinesMode::Off {
+            return None;
+        }
+        let diff = self.get_diff(&params.text_document.uri).await?;
+        self.old_side
+            .query(diff, params, self.diff_locations_mode())
+            .await
+    }
+
     fn diff_locations_mode(&self) -> DiffLocationsMode {
         *self.diff_locations_mode.lock().unwrap()
     }
@@ -532,6 +549,10 @@ impl LanguageServer for DiffLsp {
         if let Ok(mut m) = self.diagnostics_mode.write() {
             *m = diagnostics_mode;
         }
+        self.old_side
+            .set_mode(RemovedLinesMode::from_initialization_options(
+                params.initialization_options.as_ref(),
+            ));
         info!("Starting initialize");
         for (file_type, backend) in self.all_backends().await {
             info!(
@@ -641,6 +662,9 @@ impl LanguageServer for DiffLsp {
             "Doing hover: {:?}-{:?}",
             position.position.line, position.position.character,
         );
+        if let Some(old) = self.old_side_query(position).await {
+            return Ok(old.hover(params).await);
+        }
         let Some((backend, mapped, _)) = self.map_position(position).await else {
             return Ok(None);
         };
@@ -705,6 +729,9 @@ impl LanguageServer for DiffLsp {
     }
 
     async fn references(&self, params: ReferenceParams) -> LspResult<Option<Vec<Location>>> {
+        if let Some(old) = self.old_side_query(&params.text_document_position).await {
+            return Ok(old.references(params).await);
+        }
         let diff_uri = params.text_document_position.text_document.uri.clone();
         let Some((backend, mapped, _)) = self.map_position(&params.text_document_position).await
         else {
@@ -727,6 +754,12 @@ impl LanguageServer for DiffLsp {
         &self,
         params: GotoDefinitionParams,
     ) -> LspResult<Option<GotoDefinitionResponse>> {
+        if let Some(old) = self
+            .old_side_query(&params.text_document_position_params)
+            .await
+        {
+            return Ok(old.goto_definition(params).await);
+        }
         let diff_uri = params
             .text_document_position_params
             .text_document
@@ -755,6 +788,12 @@ impl LanguageServer for DiffLsp {
         &self,
         params: GotoTypeDefinitionParams,
     ) -> LspResult<Option<GotoTypeDefinitionResponse>> {
+        if let Some(old) = self
+            .old_side_query(&params.text_document_position_params)
+            .await
+        {
+            return Ok(old.goto_type_definition(params).await);
+        }
         let diff_uri = params
             .text_document_position_params
             .text_document

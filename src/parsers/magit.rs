@@ -13,6 +13,7 @@ pub struct MagitDiff {
     pub headers: HashMap<DiffHeader, String>,
     pub filenames: Vec<String>, // relative path, i.e. /src/client.rs
     pub lines_map: HashMap<InputLineNumber, (String, DiffLine)>,
+    old_lines: HashMap<InputLineNumber, SourceLineNumber>,
 }
 
 /// magit-status buffers have no review comments.
@@ -34,6 +35,7 @@ impl Parsable for MagitDiff {
             headers: magit_diff.headers,
             filenames: magit_diff.filenames,
             lines_map: magit_diff.lines_map,
+            old_lines: magit_diff.old_lines,
             parsed_at: Utc::now(),
             total_lines: 0,
             // magit shows the source right after the marker, and its
@@ -51,6 +53,7 @@ impl MagitDiff {
             headers: walked.headers,
             filenames: walked.filenames,
             lines_map: walked.lines_map,
+            old_lines: walked.old_lines,
         }
     }
 }
