@@ -80,6 +80,14 @@ If a backend binary is missing (e.g. `pylsp` isn't installed) or fails to initia
 
 Hover, definition, type definition and references return an empty result (not an error) on lines that don't map to source, like headers, comments and blank lines.
 
+## Hover format, progress and messages
+
+These follow what your editor declares in its LSP client capabilities; there is nothing to configure.
+
+- **Hover**: backends are asked for markdown, or for whatever `textDocument.hover.contentFormat` your editor declares (e.g. only `plaintext`).
+- **Progress**: if your editor declares `window.workDoneProgress`, the backends' progress (`rust-analyzer: Indexing`, ...) is forwarded, so you can tell "still indexing" from "no result". It can't be cancelled from the editor.
+- **Messages**: `window/showMessage` from a backend is shown prefixed with the backend's name. `window/logMessage` is only written to `~/.diff-lsp.log`.
+
 ## Initialization file
 
 diff-lsp reads its context (`Root:`, optional `Worktree:`, and the diff) from an initialization file. It looks for one in this order:

@@ -32,6 +32,8 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use tower_lsp::lsp_types::request::{GotoTypeDefinitionParams, GotoTypeDefinitionResponse};
 use tower_lsp::lsp_types::*;
 
+use crate::backend_events::EditorSupport;
+
 const HEADER_CONTENT_LENGTH: &str = "content-length";
 const HEADER_CONTENT_TYPE: &str = "content-type";
 
@@ -154,6 +156,8 @@ async fn reader_loop<R: AsyncBufRead + Unpin>(shared: Arc<Shared>, mut reader: R
         }
     }
     shared.fail_all_pending();
+    // Closing the channel tells the receiver that this backend is gone.
+    shared.notification_tx.lock().unwrap().take();
 }
 
 pub struct ClientForBackendServer {
@@ -248,8 +252,13 @@ impl ClientForBackendServer {
         self.shared.pending.lock().unwrap().len()
     }
 
-    #[allow(deprecated)] // root_path is deprecated but some servers still want it
     pub async fn initialize(&self) -> Result<InitializeResult> {
+        self.initialize_for(&EditorSupport::default()).await
+    }
+
+    /// `initialize`, declaring only what the editor can handle.
+    #[allow(deprecated)] // root_path is deprecated but some servers still want it
+    pub async fn initialize_for(&self, editor: &EditorSupport) -> Result<InitializeResult> {
         debug!("initialize path: {:?}", self.path);
         let root_path = self
             .path
@@ -274,7 +283,7 @@ impl ClientForBackendServer {
             capabilities: ClientCapabilities {
                 workspace: None,
                 text_document: Some(TextDocumentClientCapabilities {
-                    hover: Some(HoverClientCapabilities::default()),
+                    hover: Some(editor.hover_capabilities()),
                     references: None,
                     document_symbol: Some(DocumentSymbolClientCapabilities {
                         hierarchical_document_symbol_support: Some(true),
@@ -282,7 +291,7 @@ impl ClientForBackendServer {
                     }),
                     ..Default::default()
                 }),
-                window: None,
+                window: editor.window_capabilities(),
                 general: None,
                 experimental: None,
             },
