@@ -14,7 +14,12 @@ use tokio::io::{duplex, split, AsyncWriteExt, BufReader};
 use tower_lsp::lsp_types::*;
 use tower_lsp::{LanguageServer, LspService};
 
-const ROOT: &str = "/repo";
+/// Has demo.go as the diff shows it.
+const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/go_checkout");
+
+fn repo_uri(file: &str) -> String {
+    format!("file://{ROOT}/{file}")
+}
 
 type Requests = Arc<Mutex<Vec<Value>>>;
 
@@ -79,7 +84,7 @@ fn range(line: u32, from: u32, to: u32) -> Value {
     json!({"start": {"line": line, "character": from}, "end": {"line": line, "character": to}})
 }
 
-fn item(name: &str, uri: &str, data: Option<Value>) -> Value {
+fn item(name: &str, uri: String, data: Option<Value>) -> Value {
     let mut item = json!({"name": name, "kind": 12, "uri": uri,
                           "range": range(3, 0, 9), "selectionRange": range(3, 5, 8)});
     if let Some(data) = data {
@@ -91,7 +96,7 @@ fn item(name: &str, uri: &str, data: Option<Value>) -> Value {
 #[tokio::test]
 async fn test_implementation_maps_like_definition() {
     let (go, requests) =
-        backend(|_| json!({"result": [{"uri": "file:///repo/demo.go", "range": range(3, 5, 8)}]}));
+        backend(|_| json!({"result": [{"uri": repo_uri("demo.go"), "range": range(3, 5, 8)}]}));
     let service = service(vec![(SupportedFileType::Go, go)]);
     let server = service.inner();
     open(server).await;
@@ -108,13 +113,13 @@ async fn test_implementation_maps_like_definition() {
     assert_eq!(locations.len(), 2);
     assert_eq!(locations[0].uri, diff_uri());
     assert_eq!(locations[0].range.start, Position::new(15, 7));
-    assert_eq!(locations[1].uri.as_str(), "file:///repo/demo.go");
+    assert_eq!(locations[1].uri.as_str(), repo_uri("demo.go"));
 
     let request = requests.lock().unwrap()[0].clone();
     assert_eq!(request["method"], "textDocument/implementation");
     assert_eq!(
         request["params"]["textDocument"]["uri"],
-        "file:///repo/demo.go"
+        repo_uri("demo.go")
     );
     assert_eq!(
         request["params"]["position"],
@@ -132,10 +137,10 @@ async fn test_implementation_maps_like_definition() {
 
 #[tokio::test]
 async fn test_call_hierarchy_returns_to_the_same_backend() {
-    let caller = item("Use", "file:///repo/use.go", Some(json!(["b", 2])));
+    let caller = item("Use", repo_uri("use.go"), Some(json!(["b", 2])));
     // The extension says C, the answer came from the Go backend.
-    let callee = item("mul", "file:///repo/mul.h", None);
-    let prepared = item("Mul", "file:///repo/demo.go", Some(json!({"id": 1})));
+    let callee = item("mul", repo_uri("mul.h"), None);
+    let prepared = item("Mul", repo_uri("demo.go"), Some(json!({"id": 1})));
     let (go, requests) = backend({
         let (caller, callee, prepared) = (caller.clone(), callee.clone(), prepared.clone());
         move |method| match method {
@@ -159,7 +164,7 @@ async fn test_call_hierarchy_returns_to_the_same_backend() {
         .unwrap()
         .unwrap();
     // Not rewritten to the diff, though its line is shown there.
-    assert_eq!(items[0].uri.as_str(), "file:///repo/demo.go");
+    assert_eq!(items[0].uri.as_str(), repo_uri("demo.go"));
     assert_eq!(items[0].range.start.line, 3);
 
     let outgoing = |item| CallHierarchyOutgoingCallsParams {
@@ -186,7 +191,7 @@ async fn test_call_hierarchy_returns_to_the_same_backend() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(calls[0].to.uri.as_str(), "file:///repo/mul.h");
+    assert_eq!(calls[0].to.uri.as_str(), repo_uri("mul.h"));
     let calls = server
         .outgoing_calls(outgoing(calls[0].to.clone()))
         .await
@@ -204,7 +209,7 @@ async fn test_call_hierarchy_returns_to_the_same_backend() {
 #[test]
 fn test_untagged_item_uses_the_file_extension() {
     let original: CallHierarchyItem =
-        serde_json::from_value(item("f", "file:///repo/a.rs", Some(json!({"data": 1})))).unwrap();
+        serde_json::from_value(item("f", repo_uri("a.rs"), Some(json!({"data": 1})))).unwrap();
     assert_eq!(
         untag_item(original.clone()),
         (Some(SupportedFileType::Rust), original.clone())
@@ -214,7 +219,7 @@ fn test_untagged_item_uses_the_file_extension() {
         (Some(SupportedFileType::Go), original)
     );
     let unknown: CallHierarchyItem =
-        serde_json::from_value(item("f", "file:///repo/Makefile", None)).unwrap();
+        serde_json::from_value(item("f", repo_uri("Makefile"), None)).unwrap();
     assert_eq!(untag_item(unknown).0, None);
 }
 
