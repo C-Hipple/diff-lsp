@@ -240,7 +240,10 @@ async fn test_configured_backend_receives_options_and_settings() {
 async fn test_unconfigured_backend_is_unchanged() {
     let (init, answer, notifications) = handshake(None, None).await;
     assert_eq!(init.get("initializationOptions"), None);
-    assert_eq!(init["capabilities"].get("workspace"), None);
+    assert_eq!(
+        init["capabilities"].pointer("/workspace/configuration"),
+        None
+    );
     assert_eq!(answer, json!([null]));
     assert_eq!(notifications.len(), 1);
     assert_eq!(notifications[0]["method"], "initialized");
