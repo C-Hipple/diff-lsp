@@ -32,6 +32,8 @@ diff-lsp is a **middleware LSP server** written in Rust. It sits between a text 
 - **`src/lifecycle.rs`** — Backend crash handling (`BackendExits`), stopping backends, and ending diff-lsp on `exit` / closed stdin (`StopSignal`).
 - **`src/documents.rs`** — `OpenDocuments`, one per backend process: which source files are open there and their last-sent text. Works out the `didOpen`/`didChange`/`didSave`/`didClose` needed to match the open diff buffers.
 - **`src/backend_events.rs`** — Relays backend `$/progress` and `window/showMessage` to the editor under fresh progress tokens; `EditorSupport` (hover format, progress) decides what is declared to backends.
+- **`src/checkout.rs`** — Compares diff lines with the files on disk, so positions in a different checkout aren't looked up or mapped back.
+- **`src/hover.rs`** — Maps a hover's `range` to the diff buffer.
 - **`src/lib.rs`** — `SupportedFileType` enum (Rust/Go/Python/TypeScript), file-type-to-LSP-command mapping.
 - **`src/main.rs`** — Entry point. Reads init params from `/tmp/diff_lsp_*` tempfile, detects languages, starts the server; backend LSPs are spawned in `initialize`, once their configuration is known.
 
@@ -47,7 +49,7 @@ The editor writes a tempfile at `/tmp/diff_lsp_*` containing `Root:`, optional `
 
 ## Tests
 
-Tests live in `tests/` with fixture data in `tests/data/`. Test files: `test_lib.rs` (parsing, line mapping), `test_server.rs` (init params, worktree), `test_code_review_server.rs` (code-review format), `test_raw_git_diff.rs` (git diff format), `test_diagnostics.rs` (diagnostics mapping), `test_client.rs` (backend response reading, diagnostics capture), `test_startup_fetch.rs` (`fetchOnStartup`, against a local origin), `test_line_index.rs` (reverse line index), `test_positions.rs` (column mapping), `test_robustness.rs` (large line numbers, malformed input, no-panic paths), `test_hunk_boundaries.rs` (renames, no-newline markers, where hunks end), `test_paths.rs` (symlinked roots; spaces, quotes and non-ASCII in paths), `test_git_diff.rs` (plain git output, parser dispatch), `test_backend_config.rs` (backend configuration), `test_lifecycle.rs` (backend crashes, retries, shutdown), `test_documents.rs` (source files opened/updated/closed in backends), `test_backend_events.rs` (hover format, progress, messages).
+Tests live in `tests/` with fixture data in `tests/data/`. Test files: `test_lib.rs` (parsing, line mapping), `test_server.rs` (init params, worktree), `test_code_review_server.rs` (code-review format), `test_raw_git_diff.rs` (git diff format), `test_diagnostics.rs` (diagnostics mapping), `test_client.rs` (backend response reading, diagnostics capture), `test_startup_fetch.rs` (`fetchOnStartup`, against a local origin), `test_line_index.rs` (reverse line index), `test_positions.rs` (column mapping), `test_robustness.rs` (large line numbers, malformed input, no-panic paths), `test_hunk_boundaries.rs` (renames, no-newline markers, where hunks end), `test_paths.rs` (symlinked roots; spaces, quotes and non-ASCII in paths), `test_git_diff.rs` (plain git output, parser dispatch), `test_backend_config.rs` (backend configuration), `test_lifecycle.rs` (backend crashes, retries, shutdown), `test_documents.rs` (source files opened/updated/closed in backends), `test_checkout.rs` (checkouts that differ from the diff), `test_backend_events.rs` (hover format, progress, messages).
 
 ## Logging
 

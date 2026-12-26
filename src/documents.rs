@@ -121,6 +121,6 @@ impl OpenDocuments {
 pub fn read_source(uri: &Url) -> Option<String> {
     let path = uri.to_file_path().ok()?;
     fs::read_to_string(&path)
-        .map_err(|e| info!("Not opening file {:?}: {}", path, e))
+        .map_err(|e| info!("Can't read source file {:?}: {}", path, e))
         .ok()
 }
