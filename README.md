@@ -36,6 +36,10 @@ diff-lsp.el can manage diff-lsp for the following modes:
 * [code-review-server emacs client](https://www.github.com/C-Hipple/code-review-server)
 * [code-review](https://www.github.com/C-Hipple/code-review)
 
+## Supported diffs
+
+The `Type:` line in the header block at the top of the buffer (`code-review`, `my-code-review` or `magit-status`) says how to read it. Without one, the buffer is read as a plain unified diff: the output of `git diff`, `git show`, `git log -p`, `git format-patch` or `diff -u`. The init file for such a diff only needs a `Root:` line above it. Paths are taken relative to the root, so use git's default or `mnemonicPrefix` prefixes, or `noprefix`, but not custom ones or `git diff --relative` from a subdirectory. Combined diffs of merges (`@@@`) aren't mapped.
+
 ## Diagnostics
 
 diff-lsp collects the `textDocument/publishDiagnostics` notifications sent by the backend LSPs for the files in your diff and re-publishes them on the matching lines of the diff buffer, so lsp-mode/flycheck (or any LSP client) shows them right in magit-status or your code review.
