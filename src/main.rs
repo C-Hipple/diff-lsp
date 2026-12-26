@@ -6,8 +6,9 @@ use std::sync::Mutex;
 use chrono::Local;
 use expanduser::expanduser;
 use log::{info, LevelFilter, Log, Metadata, Record, SetLoggerError};
-use tower_lsp::{LspService, Server};
+use tower_lsp::{ClientSocket, LspService, Server};
 
+use diff_lsp::client_context::Startup;
 use diff_lsp::server::{create_backends_map, read_initialization_params_from_tempfile, DiffLsp};
 use diff_lsp::utils::{
     fetch_origin_nonblocking, get_most_recent_file_in_dirs, init_file_scan_dirs, init_file_source,
@@ -95,13 +96,14 @@ async fn main() {
         eprintln!("Failed to initialize logger: {}", e);
         return;
     }
-    let (stdin, stdout) = (tokio::io::stdin(), tokio::io::stdout());
 
     // Init file: `--init <path>` or a bare positional path (both let a client
     // pin the init params it just wrote instead of racing other sessions for
     // the newest tempfile), then $DIFF_LSP_INIT_FILE, then the newest
-    // diff_lsp_* file in the temp dir(s).
+    // diff_lsp_* file in the temp dir(s).  Without any of these, the client
+    // provides it all over LSP.
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut scanned = false;
     let tempfile_path = match init_file_source(&args, std::env::var(INIT_FILE_ENV_VAR).ok()) {
         InitFileSource::Arg(path) | InitFileSource::Env(path) => {
             if !path.is_file() {
@@ -113,15 +115,16 @@ async fn main() {
             path
         }
         InitFileSource::Scan => {
+            scanned = true;
             let dirs = init_file_scan_dirs();
             match get_most_recent_file_in_dirs(&dirs, INIT_FILE_PREFIX) {
                 Some(path) => path,
                 None => {
-                    info!("No initialization tempfile found in {:?}", dirs);
-                    eprintln!(
-                        "No initialization tempfile {}* found in {:?}; pass --init <path> or set {}",
-                        INIT_FILE_PREFIX, dirs, INIT_FILE_ENV_VAR
+                    info!(
+                        "No initialization tempfile {}* found in {:?}; using the client's root",
+                        INIT_FILE_PREFIX, dirs
                     );
+                    serve_without_init_file().await;
                     return;
                 }
             }
@@ -131,6 +134,11 @@ async fn main() {
     info!("Looking at tempfile: {:?}", tempfile_path);
     let (cwd, worktree, langs) = match read_initialization_params_from_tempfile(&tempfile_path) {
         Ok(res) => res,
+        Err(e) if scanned => {
+            info!("Ignoring unreadable {:?}: {}", tempfile_path, e);
+            serve_without_init_file().await;
+            return;
+        }
         Err(e) => {
             eprintln!(
                 "Failed to read initialization params from {:?}: {}",
@@ -141,7 +149,9 @@ async fn main() {
     };
 
     // Best effort; failures are logged inside.
-    let _ = fetch_origin_nonblocking(&cwd);
+    if !scanned {
+        let _ = fetch_origin_nonblocking(&cwd);
+    }
 
     let mut backend_root = cwd.clone();
     if let Some(wt) = worktree {
@@ -169,16 +179,35 @@ async fn main() {
 
     info!("Starting to create backends");
     // Only what the init file needs; other languages start lazily on didOpen.
+    // A scanned init file may not be this client's, so wait for `initialize`.
+    let (startup, langs) = if scanned {
+        let fetch_dir = cwd;
+        (Startup::Scanned { langs, fetch_dir }, vec![])
+    } else {
+        (Startup::Explicit, langs)
+    };
     let (backends, failures) = create_backends_map(langs, &backend_root);
     info!("Done create backends");
     let (diff_lsp_service, socket) = LspService::new(|client| {
-        DiffLsp::new(client, backends, backend_root.to_string()).with_backend_failures(failures)
+        DiffLsp::new(client, backends, backend_root.to_string())
+            .with_backend_failures(failures)
+            .with_startup(startup)
     });
 
     info!("Starting server@{:?}", backend_root);
+    serve(diff_lsp_service, socket).await;
+}
 
-    Server::new(stdin, stdout, socket)
-        .serve(diff_lsp_service)
+async fn serve_without_init_file() {
+    let (service, socket) = LspService::new(|client| {
+        DiffLsp::new(client, Default::default(), String::new()).with_startup(Startup::NoInitFile)
+    });
+    serve(service, socket).await;
+}
+
+async fn serve(service: LspService<DiffLsp>, socket: ClientSocket) {
+    Server::new(tokio::io::stdin(), tokio::io::stdout(), socket)
+        .serve(service)
         .await;
     info!("Goodbye world.");
     log::logger().flush();

@@ -16,10 +16,11 @@ use tower_lsp::{Client, LanguageServer};
 
 use anyhow::{anyhow, Result};
 
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use tokio::sync::{Mutex, RwLock};
 
 use crate::client;
+use crate::client_context::{client_root, ClientContext, OpenDocuments, ProjectRoot, Startup};
 use crate::diagnostics::{
     map_diagnostics_for_diff, publish_diagnostics_from_notification, DiagnosticsMode,
     DiagnosticsStore,
@@ -171,7 +172,12 @@ pub struct DiffLsp {
     /// Test hook: spawn this command instead of the real backend for lazy startups.
     command_override: Option<(String, Option<String>)>,
     pub diff_map: Arc<Mutex<HashMap<Url, Arc<ParsedDiff>>>>,
-    pub root: String, // The project root, without a trailing slash.  ~/diff-lsp for example
+    pub root: ProjectRoot, // The project root, without a trailing slash.  ~/diff-lsp for example
+    /// Taken in `initialize`.
+    startup: std::sync::Mutex<Startup>,
+    /// Set in `initialize`; see `client_context`.
+    context: OnceLock<ClientContext>,
+    documents: OpenDocuments,
     /// How backend locations are mapped back into the diff buffer (initializationOptions.diffLocations).
     pub diff_locations_mode: std::sync::Mutex<DiffLocationsMode>,
     /// Latest backend diagnostics per source file.
@@ -233,7 +239,10 @@ impl DiffLsp {
             startup_lock: Mutex::new(()),
             command_override: None,
             diff_map: Arc::new(Mutex::new(HashMap::new())),
-            root,
+            root: ProjectRoot::new(root),
+            startup: std::sync::Mutex::new(Startup::Explicit),
+            context: OnceLock::new(),
+            documents: OpenDocuments::default(),
             diff_locations_mode: std::sync::Mutex::new(DiffLocationsMode::default()),
             diagnostics: Arc::new(Mutex::new(DiagnosticsStore::new())),
             diagnostics_mode: Arc::new(std::sync::RwLock::new(DiagnosticsMode::default())),
@@ -253,6 +262,12 @@ impl DiffLsp {
             failed.extend(failures.iter().map(|f| f.file_type));
         }
         self.pending_failures.try_lock().unwrap().extend(failures);
+        self
+    }
+
+    /// Leaves what isn't known yet, or isn't certain, to `initialize`.
+    pub fn with_startup(mut self, startup: Startup) -> Self {
+        self.startup = std::sync::Mutex::new(startup);
         self
     }
 
@@ -338,6 +353,40 @@ impl DiffLsp {
             .await
             .insert(file_type, handle.clone());
         Some(handle)
+    }
+
+    fn context(&self) -> ClientContext {
+        self.context.get().copied().unwrap_or_default()
+    }
+
+    /// Settles what the client provides and what the init file does, and
+    /// starts the backends that were waiting for that.
+    async fn set_up_context(&self, params: &InitializeParams) {
+        let startup = std::mem::take(&mut *self.startup.lock().unwrap());
+        let (context, startup) = ClientContext::new(params, startup);
+        info!("Client context: {:?}, {:?}", context, startup);
+        let _ = self.context.set(context);
+        match startup {
+            Startup::Explicit => {}
+            Startup::Scanned { langs, fetch_dir } => {
+                fetch_origin_nonblocking(&fetch_dir);
+                let (backends, failures) = create_backends_map(langs, &self.root);
+                for backend in backends.values() {
+                    backend.set_notification_handler(self.notification_tx.clone());
+                }
+                self.backends.write().await.extend(backends);
+                self.failed_backends
+                    .lock()
+                    .await
+                    .extend(failures.iter().map(|f| f.file_type));
+                self.pending_failures.lock().await.extend(failures);
+            }
+            Startup::NoInitFile => {
+                self.root.set_from_client(client_root(params));
+                info!("Using the client's root {:?}", *self.root);
+                fetch_origin_nonblocking(&self.root);
+            }
+        }
     }
 
     async fn get_diff(&self, uri: &Url) -> Option<Arc<ParsedDiff>> {
@@ -495,14 +544,23 @@ impl DiffLsp {
         let real_path = uri.path();
         debug!("Calling refresh_file for the real path: {:?}", real_path);
 
-        let contents = match fs::read_to_string(real_path) {
-            Ok(contents) => contents,
-            Err(e) => {
+        let context = self.context();
+        let document = self.documents.get(uri);
+        let language_id = document.as_ref().map(|d| d.language_id.clone());
+        if context.client_text {
+            let diff = document.and_then(|d| context.parse(&d.text, language_id.as_deref()));
+            return self.replace_diff(uri, diff).await;
+        }
+
+        let contents = match (fs::read_to_string(real_path), document) {
+            (Ok(contents), _) => contents,
+            (Err(_), Some(document)) if uri.scheme() != "file" => document.text,
+            (Err(e), _) => {
                 warn!("Unable to read diff buffer file {:?}: {}", real_path, e);
                 return None;
             }
         };
-        if let Some(diff) = ParsedDiff::parse(&contents) {
+        if let Some(diff) = context.parse(&contents, language_id.as_deref()) {
             let diff = Arc::new(diff);
             let mut diff_map = self.diff_map.lock().await;
 
@@ -516,6 +574,25 @@ impl DiffLsp {
         } else {
             None
         }
+    }
+
+    /// Stores what the client's text parsed to.  A buffer that is closed or no
+    /// longer a diff loses its mapping and its diagnostics.
+    async fn replace_diff(&self, uri: &Url, diff: Option<ParsedDiff>) -> Option<Arc<ParsedDiff>> {
+        if let Some(diff) = diff.map(Arc::new) {
+            self.diff_map
+                .lock()
+                .await
+                .insert(uri.clone(), Arc::clone(&diff));
+            return Some(diff);
+        }
+        let had_diff = self.diff_map.lock().await.remove(uri).is_some();
+        if had_diff && self.diagnostics_mode() != DiagnosticsMode::Off {
+            self.client
+                .publish_diagnostics(uri.clone(), vec![], None)
+                .await;
+        }
+        None
     }
 }
 
@@ -532,6 +609,7 @@ impl LanguageServer for DiffLsp {
         if let Ok(mut m) = self.diagnostics_mode.write() {
             *m = diagnostics_mode;
         }
+        self.set_up_context(&params).await;
         info!("Starting initialize");
         for (file_type, backend) in self.all_backends().await {
             info!(
@@ -560,6 +638,7 @@ impl LanguageServer for DiffLsp {
                 version: Some("0.1.0".to_string()),
             }),
             capabilities: ServerCapabilities {
+                text_document_sync: Some(self.context().sync_options().into()),
                 execute_command_provider: Some(ExecuteCommandOptions {
                     commands: SUPPORTED_COMMANDS.iter().map(|c| c.to_string()).collect(),
                     ..Default::default()
@@ -655,6 +734,7 @@ impl LanguageServer for DiffLsp {
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
+        self.documents.open(&params.text_document);
         if let Some(diff) = self.refresh_file(&params.text_document.uri).await {
             let filtered_files: Vec<String> = diff.filenames.clone().into_iter().unique().collect();
             for filename in filtered_files {
@@ -696,11 +776,29 @@ impl LanguageServer for DiffLsp {
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
-        info!("Calling did_change {:?}", params)
+        debug!("Calling did_change {:?}", params.text_document);
+        let uri = params.text_document.uri.clone();
+        let reads_disk = !self.context().client_text && uri.scheme() == "file";
+        if reads_disk || !self.documents.change(params) {
+            return;
+        }
+        let before = self.get_diff(&uri).await;
+        let Some(diff) = self.refresh_file(&uri).await else {
+            return;
+        };
+        let is_open = |f: &String| before.as_ref().is_some_and(|b| b.filenames.contains(f));
+        if diff.filenames.iter().all(is_open) {
+            self.publish_diagnostics_for(&uri).await;
+        } else if let Some(text_document) = self.documents.get(&uri) {
+            // The backends need to hear about the new files.
+            self.did_open(DidOpenTextDocumentParams { text_document })
+                .await;
+        }
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
         info!("Calling did_close {:?}", params);
+        self.documents.close(&params.text_document.uri);
         self.refresh_file(&params.text_document.uri).await;
     }
 

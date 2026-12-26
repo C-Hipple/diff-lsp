@@ -1,0 +1,425 @@
+// Sessions whose root, diff text and line numbers come from the client over
+// LSP rather than from an init file, and that init-file clients are unaffected.
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use diff_lsp::client::ClientForBackendServer;
+use diff_lsp::client_context::{client_root, ClientContext, PositionsMode, Startup};
+use diff_lsp::diagnostics::{map_diagnostics_for_diff, DiagnosticsMode, DiagnosticsStore};
+use diff_lsp::parsers::utils::InputLineNumber;
+use diff_lsp::server::DiffLsp;
+use diff_lsp::symbols::build_diff_symbols;
+use diff_lsp::SupportedFileType;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tower_lsp::lsp_types::*;
+use tower_lsp::{LanguageServer, LspService};
+
+const BUN_FIXTURE: &str = "tests/data/go_diff.bun_client";
+/// Header lines at the top of the bun client's init file.
+const HEADERS: usize = 5;
+/// 0-based line and column of `Mul(x, 3)` in the diff without its headers.
+const MUL_LINE: u32 = 20;
+const MUL_COLUMN: u32 = 10;
+
+/// The diff itself, without the init file's headers.
+fn diff_text() -> String {
+    let raw = fs::read_to_string(BUN_FIXTURE).unwrap();
+    raw.split_inclusive('\n').skip(HEADERS).collect()
+}
+
+fn init_params(value: Value) -> InitializeParams {
+    let mut params = json!({ "capabilities": {} });
+    params
+        .as_object_mut()
+        .unwrap()
+        .extend(value.as_object().unwrap().clone());
+    serde_json::from_value(params).unwrap()
+}
+
+fn context(options: Value, startup: Startup) -> (ClientContext, Startup) {
+    ClientContext::new(
+        &init_params(json!({ "initializationOptions": options })),
+        startup,
+    )
+}
+
+fn scanned() -> Startup {
+    Startup::Scanned {
+        langs: vec![],
+        fetch_dir: "/nonexistent/stale".to_string(),
+    }
+}
+
+/// A gopls stand-in: hover echoes the position it was asked about, and
+/// definition always points at `Mul`'s declaration, line 4 of demo.go.
+fn fake_backend(root: &str) -> ClientForBackendServer {
+    let (ours, theirs) = tokio::io::duplex(1 << 16);
+    let (read, write) = tokio::io::split(ours);
+    let target = format!("file://{}/demo.go", root);
+    tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(theirs);
+        let mut read = BufReader::new(read);
+        loop {
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                if read.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                if let Some(n) = line.strip_prefix("Content-Length: ") {
+                    length = n.trim().parse().unwrap();
+                } else if line.trim().is_empty() {
+                    break;
+                }
+            }
+            let mut body = vec![0; length];
+            read.read_exact(&mut body).await.unwrap();
+            let msg: Value = serde_json::from_slice(&body).unwrap();
+            let result = match msg["method"].as_str() {
+                Some("initialize") => json!({ "capabilities": {} }),
+                Some("textDocument/hover") => {
+                    let p = &msg["params"];
+                    json!({ "contents": format!("{} {}:{}", p["textDocument"]["uri"].as_str().unwrap(),
+                        p["position"]["line"], p["position"]["character"]) })
+                }
+                Some("textDocument/definition") => json!({ "uri": target, "range": {
+                    "start": { "line": 3, "character": 5 }, "end": { "line": 3, "character": 8 } } }),
+                _ => continue,
+            };
+            let reply = json!({ "jsonrpc": "2.0", "id": msg["id"], "result": result }).to_string();
+            let reply = format!("Content-Length: {}\r\n\r\n{}", reply.len(), reply);
+            if write.write_all(reply.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+    });
+    ClientForBackendServer::from_streams("fake".to_string(), read, write)
+}
+
+fn service(root: &str, startup: Startup, backend_root: &str) -> LspService<DiffLsp> {
+    let backend = Arc::new(fake_backend(backend_root));
+    let (service, _socket) = LspService::new(|client| {
+        DiffLsp::new(
+            client,
+            HashMap::from([(SupportedFileType::Go, backend)]),
+            root.to_string(),
+        )
+        .with_startup(startup)
+    });
+    service
+}
+
+fn opened(uri: &Url, language_id: &str, text: String) -> DidOpenTextDocumentParams {
+    DidOpenTextDocumentParams {
+        text_document: TextDocumentItem::new(uri.clone(), language_id.to_string(), 1, text),
+    }
+}
+
+fn changed(uri: &Url, version: i32, text: &str) -> DidChangeTextDocumentParams {
+    DidChangeTextDocumentParams {
+        text_document: VersionedTextDocumentIdentifier::new(uri.clone(), version),
+        content_changes: vec![TextDocumentContentChangeEvent {
+            range: None,
+            range_length: None,
+            text: text.to_string(),
+        }],
+    }
+}
+
+fn at(uri: &Url, line: u32, character: u32) -> TextDocumentPositionParams {
+    TextDocumentPositionParams::new(
+        TextDocumentIdentifier::new(uri.clone()),
+        Position::new(line, character),
+    )
+}
+
+async fn hover(server: &DiffLsp, uri: &Url, line: u32, character: u32) -> Option<String> {
+    let params = HoverParams {
+        text_document_position_params: at(uri, line, character),
+        work_done_progress_params: Default::default(),
+    };
+    match server.hover(params).await.unwrap()?.contents {
+        HoverContents::Scalar(MarkedString::String(s)) => Some(s),
+        other => panic!("unexpected hover {other:?}"),
+    }
+}
+
+async fn definition(server: &DiffLsp, uri: &Url, line: u32, character: u32) -> Vec<Location> {
+    let params = GotoDefinitionParams {
+        text_document_position_params: at(uri, line, character),
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+    };
+    match server.goto_definition(params).await.unwrap() {
+        Some(GotoDefinitionResponse::Array(locations)) => locations,
+        other => panic!("unexpected definition {other:?}"),
+    }
+}
+
+// --- options and startup ---
+
+#[test]
+fn positions_default_to_legacy() {
+    for options in [
+        json!({}),
+        json!({"positions": null}),
+        json!({"positions": "legacy"}),
+        json!({"positions": "0-based"}),
+        json!({"positions": 0}),
+    ] {
+        let mode = PositionsMode::from_initialization_options(Some(&options));
+        assert_eq!(mode, PositionsMode::Legacy, "{options}");
+    }
+    assert_eq!(
+        PositionsMode::from_initialization_options(None),
+        PositionsMode::Legacy
+    );
+    assert_eq!(
+        PositionsMode::from_initialization_options(Some(&json!({"positions": "lsp"}))),
+        PositionsMode::Lsp
+    );
+}
+
+#[test]
+fn a_scanned_init_file_is_only_for_clients_with_legacy_positions() {
+    let (ctx, startup) = context(json!({"diffLocations": "off"}), scanned());
+    assert_eq!(startup, scanned());
+    assert!(!ctx.client_text);
+
+    let (ctx, startup) = context(json!({"positions": "lsp"}), scanned());
+    assert_eq!(startup, Startup::NoInitFile);
+    assert!(ctx.client_text);
+}
+
+#[test]
+fn an_explicit_init_file_is_always_used() {
+    let (ctx, startup) = context(json!({}), Startup::Explicit);
+    assert_eq!(startup, Startup::Explicit);
+    assert!(!ctx.client_text);
+
+    // 0-based lines are lines of the client's text, whatever set the root.
+    let (ctx, startup) = context(json!({"positions": "lsp"}), Startup::Explicit);
+    assert_eq!(startup, Startup::Explicit);
+    assert!(ctx.client_text);
+
+    let (ctx, _) = context(json!({}), Startup::NoInitFile);
+    assert!(ctx.client_text);
+    assert_eq!(ctx.positions, PositionsMode::Legacy);
+}
+
+#[test]
+fn root_comes_from_root_uri_then_folders_then_root_path() {
+    let folders = json!([{"uri": "file:///folder/", "name": "f"}]);
+    let root = |v| client_root(&init_params(v));
+    assert_eq!(
+        root(json!({"rootUri": "file:///a%20b/c", "workspaceFolders": folders.clone()})),
+        "/a b/c"
+    );
+    assert_eq!(
+        root(json!({"rootUri": null, "workspaceFolders": folders})),
+        "/folder"
+    );
+    assert_eq!(root(json!({"rootPath": "/path"})), "/path");
+    assert_eq!(root(json!({"rootUri": "file:///"})), "/");
+    assert_eq!(
+        root(json!({})),
+        std::env::current_dir().unwrap().to_string_lossy()
+    );
+}
+
+// --- diff type ---
+
+#[test]
+fn diff_type_comes_from_the_header_then_language_id_then_options() {
+    // The marker width tells the parsers apart: 2 for this layout, but always
+    // 1 for magit.
+    let width = |options: Value, language_id: &str, text: &str| {
+        let (ctx, _) = context(options, Startup::NoInitFile);
+        ctx.parse(text, Some(language_id)).map(|d| d.marker_width)
+    };
+    let text = diff_text();
+    let cr = json!({"diffType": "code-review"});
+    let magit = json!({"diffType": "magit-status"});
+
+    assert_eq!(width(cr.clone(), "diff", &text), Some(2));
+    assert_eq!(width(magit.clone(), "diff", &text), Some(1));
+    assert_eq!(width(json!({}), "my-code-review", &text), Some(2));
+    assert_eq!(width(magit.clone(), "code-review", &text), Some(2));
+    assert_eq!(
+        width(json!({"diffType": "bogus"}), "code-review", &text),
+        Some(2)
+    );
+    let with_header = fs::read_to_string(BUN_FIXTURE).unwrap();
+    assert_eq!(width(magit, "diff", &with_header), Some(2));
+    // A line of the diff isn't a header.
+    let quoting = format!("{text}\nType: magit-status\n");
+    assert_eq!(width(cr, "diff", &quoting), Some(2));
+}
+
+// --- positions ---
+
+#[test]
+fn lsp_positions_are_zero_based_lines_of_the_text() {
+    for fixture in [
+        "tests/data/go_diff.code_review_server",
+        "tests/data/go_diff.code_review_server_cards",
+        BUN_FIXTURE,
+    ] {
+        let text = fs::read_to_string(fixture).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let (legacy, _) = context(json!({}), Startup::Explicit);
+        let (lsp, _) = context(json!({"positions": "lsp"}), Startup::NoInitFile);
+        let (legacy, lsp) = (
+            legacy.parse(&text, None).unwrap(),
+            lsp.parse(&text, None).unwrap(),
+        );
+        assert!(!lsp.lines_map.is_empty());
+        assert_eq!(legacy.lines_map.len(), lsp.lines_map.len());
+        for (line, mapped) in &lsp.lines_map {
+            assert_eq!(lines[line.0 as usize], mapped.1.line);
+            assert_eq!(
+                legacy.lines_map[&InputLineNumber(line.0 + 1)],
+                mapped.clone()
+            );
+        }
+    }
+}
+
+#[test]
+fn lsp_positions_apply_to_diagnostics_and_symbols() {
+    let options = json!({"positions": "lsp", "diffType": "code-review"});
+    let (ctx, _) = context(options, Startup::NoInitFile);
+    let text = diff_text();
+    let diff = ctx.parse(&text, Some("diff")).unwrap();
+
+    // Line 14 of demo.go is `return Mul(x, 3)`, `Mul` at column 8.
+    let mul = Range::new(Position::new(13, 8), Position::new(13, 11));
+    let mut store = DiagnosticsStore::new();
+    store.update(PublishDiagnosticsParams::new(
+        Url::parse("file:///src/demo/demo.go").unwrap(),
+        vec![Diagnostic::new_simple(mul, "oops".to_string())],
+        None,
+    ));
+    let mapped = map_diagnostics_for_diff(&diff, "/src/demo", &store, DiagnosticsMode::Added);
+    assert_eq!(
+        mapped[0].range,
+        Range::new(
+            Position::new(MUL_LINE, MUL_COLUMN),
+            Position::new(MUL_LINE, MUL_COLUMN + 3)
+        )
+    );
+
+    let symbols = build_diff_symbols(&diff, &HashMap::new());
+    let last = text.lines().count() as u32 - 1;
+    assert_eq!(symbols[0].range.start.line, 6);
+    assert_eq!(symbols[0].range.end.line, last);
+}
+
+// --- server ---
+
+#[tokio::test]
+async fn client_without_init_file() {
+    let service = service("", Startup::NoInitFile, "/src/demo");
+    let server = service.inner();
+    let result = server
+        .initialize(init_params(json!({
+            "rootUri": "file:///src/demo",
+            "initializationOptions": {"positions": "lsp"},
+        })))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(result.capabilities.text_document_sync).unwrap(),
+        json!({"openClose": true, "change": 1})
+    );
+
+    // Not a file, so there is only the text.
+    let uri = Url::parse("untitled:Review-1").unwrap();
+    let text = diff_text();
+    server
+        .did_open(opened(&uri, "code-review", text.clone()))
+        .await;
+    assert_eq!(
+        hover(server, &uri, MUL_LINE, MUL_COLUMN).await.unwrap(),
+        "file:///src/demo/demo.go 13:8"
+    );
+    // `func Mul` is the text's 10th line.
+    let locations = definition(server, &uri, MUL_LINE, MUL_COLUMN).await;
+    assert_eq!(locations[0].uri, uri);
+    assert_eq!(locations[0].range.start, Position::new(9, 7));
+    assert_eq!(locations[1].uri.path(), "/src/demo/demo.go");
+    let line = text.lines().nth(9).unwrap();
+    assert!(line[7..].starts_with("Mul"), "{line}");
+
+    // A full change moves everything; a stale or partial one doesn't.
+    server
+        .did_change(changed(&uri, 3, &format!("title\n\n{text}")))
+        .await;
+    server.did_change(changed(&uri, 2, &text)).await;
+    let mut partial = changed(&uri, 4, "x");
+    partial.content_changes[0].range = Some(Range::default());
+    server.did_change(partial).await;
+    let refresh = ExecuteCommandParams {
+        command: "refresh".to_string(),
+        ..Default::default()
+    };
+    server.execute_command(refresh).await.unwrap();
+    assert_eq!(
+        hover(server, &uri, MUL_LINE + 2, MUL_COLUMN).await.unwrap(),
+        "file:///src/demo/demo.go 13:8"
+    );
+    assert!(hover(server, &uri, 6, 0).await.is_none());
+
+    // Text that is no longer a diff has nothing to map.
+    server.did_change(changed(&uri, 5, "nothing here")).await;
+    assert!(hover(server, &uri, MUL_LINE + 2, MUL_COLUMN)
+        .await
+        .is_none());
+
+    server.did_change(changed(&uri, 6, &text)).await;
+    assert!(hover(server, &uri, MUL_LINE, MUL_COLUMN).await.is_some());
+    let close = DidCloseTextDocumentParams {
+        text_document: TextDocumentIdentifier::new(uri.clone()),
+    };
+    server.did_close(close).await;
+    assert!(hover(server, &uri, MUL_LINE, MUL_COLUMN).await.is_none());
+}
+
+#[tokio::test]
+async fn init_file_client_keeps_the_file_and_its_line_numbers() {
+    // As both existing clients do: the init file has headers the buffer
+    // doesn't, positions are 1-based lines of the init file, and the rootUri
+    // isn't the project (the bun client sends "/").
+    for startup in [Startup::Explicit, scanned()] {
+        let service = service("/src/demo", startup, "/src/demo");
+        let server = service.inner();
+        let result = server
+            .initialize(init_params(json!({"rootUri": "file:///"})))
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(result.capabilities.text_document_sync).unwrap(),
+            json!({"openClose": true, "change": 0})
+        );
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(BUN_FIXTURE);
+        let uri = Url::from_file_path(path).unwrap();
+        server.did_open(opened(&uri, "diff", diff_text())).await;
+
+        let line = MUL_LINE + HEADERS as u32 + 1;
+        let expected = "file:///src/demo/demo.go 13:8";
+        assert_eq!(
+            hover(server, &uri, line, MUL_COLUMN).await.unwrap(),
+            expected
+        );
+        server.did_change(changed(&uri, 2, "")).await;
+        assert_eq!(
+            hover(server, &uri, line, MUL_COLUMN).await.unwrap(),
+            expected
+        );
+        let locations = definition(server, &uri, line, MUL_COLUMN).await;
+        assert_eq!(locations[0].range.start.line, 15);
+    }
+}
