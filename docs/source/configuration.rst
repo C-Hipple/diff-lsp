@@ -78,7 +78,7 @@ How it works
 1. When ``diff-lsp`` reads the initialization tempfile, it looks for the ``Worktree:`` field.
 2. If ``Worktree: <subfolder>`` is present, ``diff-lsp`` joins this subfolder with the ``Root`` path.
 3. If the resulting path exists, ``diff-lsp`` uses this path as the current working directory when spawning backend LSP clients.
-4. If the worktree subfolder does not exist, ``diff-lsp`` gracefully falls back to using the ``Root`` path.
+4. If the worktree subfolder does not exist, ``diff-lsp`` falls back to using the ``Root`` path and shows a warning.
 
 This is particularly useful for monorepos or projects where the LSP should be scoped to a specific part of the codebase.
 

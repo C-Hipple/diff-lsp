@@ -21,11 +21,13 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::backend_config::{split_args, BackendConfig, BackendConfigs};
 use crate::backend_events::{labelled_sender, start_forwarder, BackendEvent, EditorSupport};
+use crate::checkout;
 use crate::client;
 use crate::diagnostics::{
     map_diagnostics_for_diff, publish_diagnostics_from_notification, DiagnosticsMode,
     DiagnosticsStore,
 };
+use crate::hover::map_hover_range;
 use crate::lifecycle::BackendExits;
 use crate::parsers::file_header::{diff_git_filename, status_filename};
 use crate::project_root::ProjectRoot;
@@ -187,6 +189,11 @@ pub struct DiffLsp {
     exits: BackendExits,
     /// Failures from before the client was ready; shown in `initialized`.
     pending_failures: Mutex<Vec<BackendFailure>>,
+    /// Shown in `initialized`, like `pending_failures`.
+    startup_warning: Mutex<Option<String>>,
+    /// Diff buffers the user has been told don't match the checkout, since
+    /// they were last read.
+    checkout_warned: Mutex<HashSet<Url>>,
     /// Serializes lazy backend startup so a language is only spawned once.
     startup_lock: Mutex<()>,
     /// Test hook: spawn this command instead of the real backend for lazy startups.
@@ -229,20 +236,31 @@ async fn publish_diff_diagnostics(
     if mode == DiagnosticsMode::Off {
         return;
     }
-    let to_publish: Vec<(Url, Vec<Diagnostic>)> = {
+    let diffs: Vec<(Url, Arc<ParsedDiff>)> = {
         let diff_map = diff_map.lock().await;
-        let store = store.lock().await;
         diff_map
             .iter()
             .filter(|(uri, _)| only_uri.is_none_or(|only| only == *uri))
-            .map(|(uri, diff)| {
-                (
-                    uri.clone(),
-                    map_diagnostics_for_diff(diff, root, &store, mode),
-                )
-            })
+            .map(|(uri, diff)| (uri.clone(), Arc::clone(diff)))
             .collect()
     };
+    let mut to_publish: Vec<(Url, Vec<Diagnostic>)> = vec![];
+    for (uri, diff) in diffs {
+        let with_diagnostics: HashSet<String> = {
+            let store = store.lock().await;
+            diff.filenames
+                .iter()
+                .filter(|f| {
+                    uri_from_relative_filename(root.to_string(), f)
+                        .is_some_and(|uri| store.get(&uri).is_some())
+                })
+                .cloned()
+                .collect()
+        };
+        let diff = checkout::keep_matching_lines(&diff, root, |f| with_diagnostics.contains(f));
+        let diags = map_diagnostics_for_diff(&diff, root, &*store.lock().await, mode);
+        to_publish.push((uri, diags));
+    }
     for (uri, diags) in to_publish {
         info!("Publishing {} diagnostics to {}", diags.len(), uri);
         client.publish_diagnostics(uri, diags, None).await;
@@ -264,6 +282,8 @@ impl DiffLsp {
             backends,
             failed_backends,
             pending_failures: Mutex::new(vec![]),
+            startup_warning: Mutex::new(None),
+            checkout_warned: Mutex::new(HashSet::new()),
             startup_lock: Mutex::new(()),
             command_override: None,
             startup_fetch_repo: None,
@@ -294,6 +314,12 @@ impl DiffLsp {
     /// editor's `fetchOnStartup` option is first known.
     pub fn with_startup_fetch(mut self, repo_path: String) -> Self {
         self.startup_fetch_repo = Some(repo_path);
+        self
+    }
+
+    /// A warning to show the user once the client is initialized.
+    pub fn with_startup_warning(mut self, warning: Option<String>) -> Self {
+        self.startup_warning = Mutex::new(warning);
         self
     }
 
@@ -509,6 +535,17 @@ impl DiffLsp {
             return None;
         };
         let uri = self.project_root.backend_uri(&source_map.file_name)?;
+        if !checkout::line_matches(&self.root, &source_map) {
+            self.warn_checkout_mismatch(&params.text_document.uri, &source_map.file_name)
+                .await;
+            return None;
+        }
+        let diff_uri = &params.text_document.uri;
+        if self.checkout_warned.lock().await.contains(diff_uri) {
+            // The right commit may have been checked out since; the backends
+            // still have the text from before.
+            self.sync_documents().await;
+        }
         let mapped = TextDocumentPositionParams {
             text_document: TextDocumentIdentifier { uri },
             // The source map's lines are 1-indexed; the client's column
@@ -516,6 +553,18 @@ impl DiffLsp {
             position: source_map.source_position(params.position),
         };
         Some((backend, mapped, source_map))
+    }
+
+    /// Tells the user the checkout isn't the diff's, once per diff buffer
+    /// until it is read again.
+    async fn warn_checkout_mismatch(&self, diff_uri: &Url, filename: &str) {
+        let message = checkout::mismatch_message(&self.root, filename);
+        info!("{}", message);
+        if self.checkout_warned.lock().await.insert(diff_uri.clone()) {
+            self.client
+                .show_message(MessageType::WARNING, message)
+                .await;
+        }
     }
 
     fn diff_locations_mode(&self) -> DiffLocationsMode {
@@ -533,6 +582,7 @@ impl DiffLsp {
         let Some(diff) = self.get_diff(diff_uri).await else {
             return Some(locs);
         };
+        let diff = checkout::keep_matching_lines(&diff, &self.root, |_| true);
         let index = ReverseIndex::from_diff(&diff);
         let mapper = DiffLocationMapper {
             index: &index,
@@ -553,6 +603,7 @@ impl DiffLsp {
         let Some(diff) = self.get_diff(diff_uri).await else {
             return Some(resp);
         };
+        let diff = checkout::keep_matching_lines(&diff, &self.root, |_| true);
         let index = ReverseIndex::from_diff(&diff);
         let mapper = DiffLocationMapper {
             index: &index,
@@ -694,6 +745,7 @@ impl DiffLsp {
         };
         if let Some(diff) = ParsedDiff::parse(&contents) {
             let diff = Arc::new(diff);
+            self.checkout_warned.lock().await.remove(uri);
             let mut diff_map = self.diff_map.lock().await;
 
             if let Some(diff_before) = diff_map.get(uri) {
@@ -799,6 +851,11 @@ impl LanguageServer for DiffLsp {
         info!("Starting Initialized");
         self.start_diagnostics_task().await;
         let pending: Vec<BackendFailure> = self.pending_failures.lock().await.drain(..).collect();
+        if let Some(warning) = self.startup_warning.lock().await.take() {
+            self.client
+                .show_message(MessageType::WARNING, warning)
+                .await;
+        }
         for failure in pending {
             warn!("Backend disabled: {}", failure.user_message());
             self.client
@@ -863,17 +920,26 @@ impl LanguageServer for DiffLsp {
             "Doing hover: {:?}-{:?}",
             position.position.line, position.position.character,
         );
-        let Some((backend, mapped, _)) = self.map_position(position).await else {
+        let (diff_uri, line) = (position.text_document.uri.clone(), position.position.line);
+        let Some((backend, mapped, source_map)) = self.map_position(position).await else {
             return Ok(None);
         };
         let mapped_params = HoverParams {
             text_document_position_params: mapped,
             work_done_progress_params: params.work_done_progress_params,
         };
-        Ok(backend.hover(mapped_params).await.unwrap_or_else(|e| {
+        let mut hover = backend.hover(mapped_params).await.unwrap_or_else(|e| {
             warn!("Backend request failed: {:?}", e);
             None
-        }))
+        });
+        if let Some(hover) = hover.as_mut() {
+            if let (Some(range), Some(diff)) = (hover.range, self.get_diff(&diff_uri).await) {
+                let diff =
+                    checkout::keep_matching_lines(&diff, &self.root, |f| f == source_map.file_name);
+                hover.range = map_hover_range(&diff, line, &source_map, range);
+            }
+        }
+        Ok(hover)
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
@@ -982,6 +1048,8 @@ impl LanguageServer for DiffLsp {
             Some(diff) => diff,
             None => return Ok(None),
         };
+
+        let diff = checkout::keep_matching_lines(&diff, &self.root, |_| true);
 
         // Fetch backend symbols for every file in the diff we have a backend for.
         // A failing backend just leaves that file without children.
