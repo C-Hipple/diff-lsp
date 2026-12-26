@@ -29,6 +29,25 @@ pub(crate) struct WalkedDiff {
     pub filenames: Vec<String>,
     pub lines_map: HashMap<InputLineNumber, (String, DiffLine)>,
     pub total_lines: usize,
+    pub sections: Vec<DiffSection>,
+}
+
+impl WalkedDiff {
+    fn start_section(&mut self, kind: SectionKind, line_num: u32) {
+        let line = InputLineNumber::new(line_num);
+        self.sections.push(DiffSection {
+            kind,
+            start: line,
+            end: line,
+        });
+    }
+
+    /// Counts an unmapped line as part of the current hunk.
+    fn extend_section(&mut self, line_num: u32) {
+        if let Some(section) = self.sections.last_mut() {
+            section.end = InputLineNumber::new(line_num);
+        }
+    }
 }
 
 /// Whether `line` opens a block of review comments or plugin annotations.
@@ -105,6 +124,7 @@ pub(crate) fn walk_hunks(source: &str, flavor: &DiffFlavor) -> WalkedDiff {
             current_filename = filename;
             trace!("Current filename when parsing: {:?}", current_filename);
             diff.filenames.push(current_filename.clone());
+            diff.start_section(SectionKind::File, line_num);
             building_hunk = false;
             continue;
         }
@@ -118,6 +138,7 @@ pub(crate) fn walk_hunks(source: &str, flavor: &DiffFlavor) -> WalkedDiff {
                     new_lines_left = new_lines;
                     hunk_start = new_start;
                     at_source_line = 0;
+                    diff.start_section(SectionKind::Hunk, line_num);
                 }
                 None => {
                     // Don't map the following lines against a stale hunk.
@@ -136,10 +157,14 @@ pub(crate) fn walk_hunks(source: &str, flavor: &DiffFlavor) -> WalkedDiff {
             if building_hunk && is_review_comment_start(line) {
                 trace!("({:?}) Review Start: {}", line_num, line);
                 in_review = true;
+                diff.extend_section(line_num);
                 continue;
             }
 
             if in_review {
+                if !line.is_empty() {
+                    diff.extend_section(line_num);
+                }
                 if is_review_comment_end(line) {
                     trace!("({:?}) Review End: {}", line_num, line);
                     in_review = false;
@@ -153,6 +178,7 @@ pub(crate) fn walk_hunks(source: &str, flavor: &DiffFlavor) -> WalkedDiff {
 
         if building_hunk {
             if is_no_newline_marker(line) {
+                diff.extend_section(line_num);
                 continue;
             }
             let line_type = LineType::from_line(line);

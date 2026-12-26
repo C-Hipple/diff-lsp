@@ -173,6 +173,23 @@ impl SourceLineNumber {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SectionKind {
+    File,
+    Hunk,
+}
+
+/// A file section or hunk of the diff buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffSection {
+    pub kind: SectionKind,
+    /// The file header or `@@` line.
+    pub start: InputLineNumber,
+    /// The last line that belongs to a hunk without being in `lines_map` (its
+    /// header, review comments, no-newline markers).  `start` for files.
+    pub end: InputLineNumber,
+}
+
 #[allow(dead_code)]
 #[derive(Default, Debug, Clone)]
 pub struct ParsedDiff {
@@ -185,6 +202,8 @@ pub struct ParsedDiff {
     /// Columns before the source text on each diff line; see
     /// infer_marker_width.
     pub marker_width: u32,
+    /// File sections and hunks, in buffer order.
+    pub sections: Vec<DiffSection>,
 }
 
 impl ParsedDiff {

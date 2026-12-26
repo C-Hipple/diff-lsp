@@ -33,6 +33,7 @@ pub struct GitDiff {
     pub filenames: Vec<String>, // relative path, i.e. src/client.rs
     pub lines_map: HashMap<InputLineNumber, (String, DiffLine)>,
     pub total_lines: usize,
+    sections: Vec<DiffSection>,
 }
 
 impl Parsable for GitDiff {
@@ -56,6 +57,7 @@ impl Parsable for GitDiff {
             parsed_at: Utc::now(),
             total_lines: diff.total_lines,
             marker_width: 1,
+            sections: diff.sections,
         })
     }
 }
@@ -95,6 +97,15 @@ impl Hunk {
 }
 
 impl GitDiff {
+    fn start_section(&mut self, kind: SectionKind, line_num: u32) {
+        let line = InputLineNumber::new(line_num);
+        self.sections.push(DiffSection {
+            kind,
+            start: line,
+            end: line,
+        });
+    }
+
     fn self_parse(source: &str) -> Self {
         let lines: Vec<&str> = source.lines().collect();
         let mut diff = GitDiff {
@@ -108,6 +119,8 @@ impl GitDiff {
         // The file that hunks belong to.
         let mut current: Option<String> = None;
         let mut hunk = Hunk::default();
+        // Whether a git header line already started the current file's section.
+        let mut in_git_header = false;
 
         for (i, line) in lines.iter().copied().enumerate() {
             // Editor lines are 1-indexed, enumerate is 0-indexed.
@@ -117,6 +130,11 @@ impl GitDiff {
 
             // `\ No newline at end of file` is about the line above it.
             if line.starts_with('\\') {
+                if let Some(section) = diff.sections.last_mut() {
+                    if section.kind == SectionKind::Hunk {
+                        section.end = InputLineNumber::new(line_num);
+                    }
+                }
                 continue;
             }
 
@@ -147,6 +165,8 @@ impl GitDiff {
                 current = None;
                 renamed_to = None;
                 header_name = name_from_git_header(names);
+                in_git_header = true;
+                diff.start_section(SectionKind::File, line_num);
                 diff.filenames.extend(header_name.clone());
             } else if let Some(name) = line
                 .strip_prefix("diff --cc ")
@@ -156,6 +176,8 @@ impl GitDiff {
                 renamed_to = None;
                 header_name = None;
                 diff.filenames.push(unquote(name));
+                in_git_header = true;
+                diff.start_section(SectionKind::File, line_num);
             } else if let Some(name) = line
                 .strip_prefix("rename to ")
                 .or_else(|| line.strip_prefix("copy to "))
@@ -168,6 +190,9 @@ impl GitDiff {
                 diff.filenames.push(name.clone());
                 renamed_to = Some(name);
             } else if let Some((old, new)) = file_names_at(&lines[i..]) {
+                if !std::mem::take(&mut in_git_header) {
+                    diff.start_section(SectionKind::File, line_num);
+                }
                 let name = renamed_to
                     .take()
                     .unwrap_or_else(|| new_name(old, new, header_name.as_deref()));
@@ -177,6 +202,7 @@ impl GitDiff {
                 }
                 current = Some(name);
             } else if line.starts_with("@@ -") {
+                diff.start_section(SectionKind::Hunk, line_num);
                 hunk = match parse_header(line) {
                     Some((_, old_left, at_source_line, new_left)) => Hunk {
                         old_left,
@@ -188,6 +214,7 @@ impl GitDiff {
             } else if line.starts_with(|c: char| c.is_alphanumeric()) {
                 // `commit ...`, `From ...`, `Only in ...`: past the file.
                 current = None;
+                in_git_header = false;
             }
         }
         diff

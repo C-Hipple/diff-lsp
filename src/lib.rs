@@ -6,12 +6,12 @@ use strum_macros::EnumIter;
 
 pub mod backend_config;
 pub mod backend_events;
+pub mod call_hierarchy;
 pub mod checkout;
 pub mod client;
-pub mod client;
-pub mod diagnostics;
 pub mod diagnostics;
 pub mod documents;
+pub mod folding;
 pub mod hover;
 pub mod lifecycle;
 pub mod line_index;
@@ -21,6 +21,7 @@ pub mod reverse_map;
 pub mod server;
 pub mod symbols;
 pub mod utils;
+pub mod workspace_symbols;
 
 #[derive(Debug, Hash, PartialEq, std::cmp::Eq, Copy, Clone, EnumIter)]
 pub enum SupportedFileType {
