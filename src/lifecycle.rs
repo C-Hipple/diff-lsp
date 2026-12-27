@@ -27,6 +27,16 @@ const STABLE_UPTIME: Duration = Duration::from_secs(10 * 60);
 /// How long requests still running at `exit` get to finish.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// The number of crashes counted for a backend that has just crashed after
+/// `uptime`, with `previous` ones before.
+pub fn crash_count(previous: u32, uptime: Duration) -> u32 {
+    if uptime >= STABLE_UPTIME {
+        1
+    } else {
+        previous + 1
+    }
+}
+
 /// Handles backends that exit on their own. Cheap to clone, so a watcher task
 /// per backend can share it with the server.
 #[derive(Debug, Clone)]
@@ -60,10 +70,7 @@ impl BackendExits {
     fn record_crash(&self, file_type: SupportedFileType, uptime: Duration) -> u32 {
         let mut crashes = self.crashes.lock().unwrap();
         let count = crashes.entry(file_type).or_insert(0);
-        if uptime >= STABLE_UPTIME {
-            *count = 0;
-        }
-        *count += 1;
+        *count = crash_count(*count, uptime);
         *count
     }
 

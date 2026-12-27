@@ -15,6 +15,7 @@ pub mod folding;
 pub mod hover;
 pub mod lifecycle;
 pub mod line_index;
+pub mod old_side;
 pub mod parsers;
 pub mod project_root;
 pub mod reverse_map;

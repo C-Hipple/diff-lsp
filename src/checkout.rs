@@ -15,7 +15,7 @@ use crate::parsers::utils::{
 use crate::uri_from_relative_filename;
 
 /// The text of a diff line after its marker, `marker_width` UTF-16 columns wide.
-fn without_marker(line: &str, marker_width: u32) -> &str {
+pub(crate) fn without_marker(line: &str, marker_width: u32) -> &str {
     let mut columns = 0;
     for (i, c) in line.char_indices() {
         if columns >= marker_width {
@@ -29,7 +29,7 @@ fn without_marker(line: &str, marker_width: u32) -> &str {
 /// Whether two lines have the same text.  How much whitespace there is doesn't
 /// count: diffs are shown with tabs expanded (delta), and without carriage
 /// returns or trailing spaces.
-fn same_text(a: &str, b: &str) -> bool {
+pub(crate) fn same_text(a: &str, b: &str) -> bool {
     a.split_whitespace().eq(b.split_whitespace())
 }
 
@@ -38,7 +38,7 @@ fn source_text(root: &str, filename: &str) -> Option<String> {
     read_source(&uri_from_relative_filename(root.to_string(), filename)?)
 }
 
-fn source_line<'a>(lines: &[&'a str], number: SourceLineNumber) -> Option<&'a str> {
+pub(crate) fn source_line<'a>(lines: &[&'a str], number: SourceLineNumber) -> Option<&'a str> {
     lines.get((number.0 as usize).checked_sub(1)?).copied()
 }
 

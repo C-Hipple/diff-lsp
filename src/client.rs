@@ -12,7 +12,7 @@
 use anyhow::{anyhow, Result};
 use expanduser::expanduser;
 use log::{debug, info, warn};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::canonicalize;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -554,6 +554,15 @@ impl ClientForBackendServer {
         self.shared.write_value(&message(method, params)?).await
     }
 
+    async fn notify_document_event(&self, event: &DocumentEvent) -> Result<()> {
+        match event {
+            DocumentEvent::Open(p) => self.notify("textDocument/didOpen", p).await,
+            DocumentEvent::Change(p) => self.notify("textDocument/didChange", p).await,
+            DocumentEvent::Save(p) => self.notify("textDocument/didSave", p).await,
+            DocumentEvent::Close(p) => self.notify("textDocument/didClose", p).await,
+        }
+    }
+
     /// Opens, updates and closes source files in the backend so that it has
     /// exactly the `wanted` ones open, with their current text on disk.
     ///
@@ -565,18 +574,31 @@ impl ClientForBackendServer {
         wanted: impl Future<Output = Vec<Url>>,
     ) {
         let mut documents = self.documents.lock().await;
-        for event in documents.reconcile(file_type, &wanted.await, read_source) {
-            let sent = match &event {
-                DocumentEvent::Open(p) => self.notify("textDocument/didOpen", p).await,
-                DocumentEvent::Change(p) => self.notify("textDocument/didChange", p).await,
-                DocumentEvent::Save(p) => self.notify("textDocument/didSave", p).await,
-                DocumentEvent::Close(p) => self.notify("textDocument/didClose", p).await,
-            };
-            if let Err(e) = sent {
-                warn!("[{}] failed to update open files: {}", self.lsp_command, e);
-                return;
-            }
+        let events = documents.reconcile(file_type, &wanted.await, read_source);
+        if let Err(e) = self.notify_document_events(events).await {
+            warn!("[{}] failed to update open files: {}", self.lsp_command, e);
         }
+    }
+
+    /// Like [`Self::sync_documents`], with `texts` as the open files instead of
+    /// what's on disk.  Nothing was saved, so no `didSave` is sent.
+    pub async fn sync_texts(
+        &self,
+        file_type: SupportedFileType,
+        texts: &BTreeMap<Url, String>,
+    ) -> Result<()> {
+        let mut documents = self.documents.lock().await;
+        let wanted: Vec<Url> = texts.keys().cloned().collect();
+        let mut events = documents.reconcile(file_type, &wanted, |uri| texts.get(uri).cloned());
+        events.retain(|event| !matches!(event, DocumentEvent::Save(_)));
+        self.notify_document_events(events).await
+    }
+
+    async fn notify_document_events(&self, events: Vec<DocumentEvent>) -> Result<()> {
+        for event in &events {
+            self.notify_document_event(event).await?;
+        }
+        Ok(())
     }
 
     /// Request + deserialize; a null or unparseable result becomes `Ok(None)`.
