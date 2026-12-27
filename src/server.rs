@@ -811,7 +811,6 @@ impl DiffLsp {
         if context.client_text {
             return self.refresh_from_client_text(uri).await;
         }
-        let document = self.documents.get(uri);
         let real_path = uri
             .to_file_path()
             .unwrap_or_else(|_| PathBuf::from(uri.path()));
@@ -824,8 +823,7 @@ impl DiffLsp {
                 return None;
             }
         };
-        let language_id = document.as_ref().map(|d| d.language_id.as_str());
-        if let Some(diff) = context.parse(&contents, language_id) {
+        if let Some(diff) = context.parse(&contents, None) {
             let diff = Arc::new(diff);
             self.checkout_warned.lock().await.remove(uri);
             let mut diff_map = self.diff_map.lock().await;
@@ -1103,14 +1101,10 @@ impl LanguageServer for DiffLsp {
         if !self.context().client_text || !self.documents.change(params) {
             return;
         }
-        let before = self.get_diff(&uri).await;
-        let after = self.refresh_file(&uri, true).await;
-        let files = |diff: &Option<Arc<ParsedDiff>>| -> HashSet<String> {
-            diff.iter().flat_map(|d| d.filenames.clone()).collect()
-        };
-        if files(&before) != files(&after) {
-            self.sync_and_start_backends(after.as_slice()).await;
-        }
+        let diff = self.refresh_file(&uri, true).await;
+        // Even if it has the same files: a new diff often means that they
+        // changed on disk.  Nothing is sent for those that didn't.
+        self.sync_and_start_backends(diff.as_slice()).await;
         self.publish_diagnostics_for(&uri).await;
     }
 

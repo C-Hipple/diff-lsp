@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use diff_lsp::client::{read_message, ClientForBackendServer};
 use diff_lsp::client_context::{client_root, ClientContext, PositionsMode, Startup};
@@ -14,7 +14,7 @@ use diff_lsp::server::DiffLsp;
 use diff_lsp::symbols::build_diff_symbols;
 use diff_lsp::SupportedFileType;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tower_lsp::lsp_types::*;
 use tower_lsp::{LanguageServer, LspService};
 
@@ -49,31 +49,23 @@ fn context(options: Value, startup: Startup) -> (ClientContext, Startup) {
     )
 }
 
+/// The messages a backend got.
+type Log = Arc<Mutex<Vec<Value>>>;
+
 /// A gopls stand-in: hover echoes the position it was asked about, and
 /// definition always points at `Mul`'s declaration, line 4 of demo.go.
-fn fake_backend(root: &str) -> ClientForBackendServer {
+fn fake_backend(root: &str) -> (ClientForBackendServer, Log) {
     let (ours, theirs) = tokio::io::duplex(1 << 16);
     let (read, write) = tokio::io::split(ours);
     let target = format!("file://{}/demo.go", root);
+    let received = Log::default();
+    let log = received.clone();
     tokio::spawn(async move {
         let (read, mut write) = tokio::io::split(theirs);
         let mut read = BufReader::new(read);
-        loop {
-            let mut length = 0;
-            loop {
-                let mut line = String::new();
-                if read.read_line(&mut line).await.unwrap_or(0) == 0 {
-                    return;
-                }
-                if let Some(n) = line.strip_prefix("Content-Length: ") {
-                    length = n.trim().parse().unwrap();
-                } else if line.trim().is_empty() {
-                    break;
-                }
-            }
-            let mut body = vec![0; length];
-            read.read_exact(&mut body).await.unwrap();
-            let msg: Value = serde_json::from_slice(&body).unwrap();
+        while let Ok(Some(body)) = read_message(&mut read).await {
+            let msg: Value = serde_json::from_str(&body).unwrap();
+            log.lock().unwrap().push(msg.clone());
             let result = match msg["method"].as_str() {
                 Some("initialize") => json!({ "capabilities": {} }),
                 Some("textDocument/hover") => {
@@ -85,18 +77,23 @@ fn fake_backend(root: &str) -> ClientForBackendServer {
                     "start": { "line": 3, "character": 5 }, "end": { "line": 3, "character": 8 } } }),
                 _ => continue,
             };
-            let reply = json!({ "jsonrpc": "2.0", "id": msg["id"], "result": result }).to_string();
-            let reply = format!("Content-Length: {}\r\n\r\n{}", reply.len(), reply);
+            let reply = framed(&json!({ "jsonrpc": "2.0", "id": msg["id"], "result": result }));
             if write.write_all(reply.as_bytes()).await.is_err() {
                 return;
             }
         }
     });
-    ClientForBackendServer::from_streams("fake".to_string(), read, write)
+    let client = ClientForBackendServer::from_streams("fake".to_string(), read, write);
+    (client, received)
 }
 
 fn service(root: &str, startup: Startup, backend_root: &str) -> LspService<DiffLsp> {
-    let backend = Arc::new(fake_backend(backend_root));
+    service_and_log(root, startup, backend_root).0
+}
+
+fn service_and_log(root: &str, startup: Startup, backend_root: &str) -> (LspService<DiffLsp>, Log) {
+    let (backend, log) = fake_backend(backend_root);
+    let backend = Arc::new(backend);
     let (service, _socket) = LspService::new(|client| {
         DiffLsp::new(
             client,
@@ -105,7 +102,7 @@ fn service(root: &str, startup: Startup, backend_root: &str) -> LspService<DiffL
         )
         .with_startup(startup)
     });
-    service
+    (service, log)
 }
 
 fn opened(uri: &Url, language_id: &str, text: String) -> DidOpenTextDocumentParams {
@@ -396,6 +393,49 @@ async fn client_without_init_file() {
     };
     server.did_close(close).await;
     assert!(hover(server, &uri, MUL_LINE, MUL_COLUMN).await.is_none());
+}
+
+/// A new diff of the same files usually comes from an edit to one of them.
+#[tokio::test]
+async fn a_changed_diff_updates_its_files_in_the_backend() {
+    let dir = std::env::temp_dir().join(format!("diff-lsp-changed-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let root = fs::canonicalize(&dir).unwrap();
+    let source = fs::read_to_string(format!("{ROOT}/demo.go")).unwrap();
+    fs::write(root.join("demo.go"), &source).unwrap();
+    let root_str = root.to_str().unwrap();
+    let (service, log) = service_and_log("", Startup::NoInitFile, root_str);
+    let server = service.inner();
+    server
+        .initialize(init_params(json!({
+            "rootUri": format!("file://{root_str}"),
+            "initializationOptions": {"positions": "LSP"},
+        })))
+        .await
+        .unwrap();
+    let uri = Url::parse("untitled:Review-1").unwrap();
+    let text = diff_text();
+    server
+        .did_open(opened(&uri, "code-review", text.clone()))
+        .await;
+
+    let edited = format!("{source}\n// edited\n");
+    fs::write(root.join("demo.go"), &edited).unwrap();
+    server
+        .did_change(changed(&uri, 2, &format!("title\n\n{text}")))
+        .await;
+    // Answered after everything sent before it was read.
+    assert!(hover(server, &uri, MUL_LINE + 2, MUL_COLUMN)
+        .await
+        .is_some());
+    let log = log.lock().unwrap();
+    let texts: Vec<&Value> = log
+        .iter()
+        .filter(|m| m["method"] == "textDocument/didChange")
+        .map(|m| &m["params"]["contentChanges"][0]["text"])
+        .collect();
+    assert_eq!(texts, [&json!(edited)]);
+    fs::remove_dir_all(&root).unwrap();
 }
 
 #[tokio::test]

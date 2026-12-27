@@ -35,7 +35,7 @@ fn string_option<T>(
     parse: impl Fn(&str) -> Option<T>,
 ) -> Option<T> {
     let value = options?.get(key).filter(|v| !v.is_null())?;
-    let parsed = value.as_str().and_then(parse);
+    let parsed = value.as_str().and_then(|s| parse(&s.to_ascii_lowercase()));
     if parsed.is_none() {
         warn!("Ignoring unknown value for {}: {}", key, value);
     }
@@ -201,9 +201,7 @@ impl SessionRoot {
 
     /// Replaces the startup root.  Only the first call has an effect.
     pub fn set_from_client(&self, root: &str) {
-        if self.client.set(ProjectRoot::new(root)).is_err() {
-            warn!("The project root is already set");
-        }
+        let _ = self.client.set(ProjectRoot::new(root));
     }
 }
 

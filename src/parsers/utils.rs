@@ -155,7 +155,7 @@ pub trait Parsable {
     // fn map_diff_line_to_src(&self, line_num: u32) -> Option<SourceMap>;
 }
 
-/// InputLineNumber refers to a line number on the tempfile input that was initial parsed
+/// A line of the diff buffer, counted as in LSP positions (see `PositionsMode`).
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct InputLineNumber(pub u32);
 
