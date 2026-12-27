@@ -155,7 +155,7 @@ pub trait Parsable {
     // fn map_diff_line_to_src(&self, line_num: u32) -> Option<SourceMap>;
 }
 
-/// InputLineNumber refers to a line number on the tempfile input that was initial parsed
+/// A line of the diff buffer, counted as in LSP positions (see `PositionsMode`).
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct InputLineNumber(pub u32);
 
@@ -262,7 +262,7 @@ impl Parsable for ParsedDiff {
 /// buffer.  The block runs from the first `Key: value` line, which a title may
 /// precede, to a blank line or the first file; a `Type:` further down is
 /// content.
-fn buffer_type(source: &str) -> Option<&str> {
+pub(crate) fn buffer_type(source: &str) -> Option<&str> {
     source
         .lines()
         .take_while(|line| !is_file_header(line) && !line.starts_with("@@"))

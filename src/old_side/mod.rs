@@ -26,10 +26,10 @@ use tower_lsp::Client;
 use crate::backend_config::BackendConfig;
 use crate::backend_events::EditorSupport;
 use crate::client::ClientForBackendServer;
+use crate::client_context::SessionRoot;
 use crate::documents::read_source;
 use crate::lifecycle::{crash_count, MAX_RESTARTS};
 use crate::parsers::utils::{delta_marker_width, InputLineNumber, LineType, ParsedDiff};
-use crate::project_root::ProjectRoot;
 use crate::reverse_map::DiffLocationsMode;
 use crate::server::spawn_configured_backend;
 use crate::SupportedFileType;
@@ -137,7 +137,7 @@ struct LoadedDiff {
 #[derive(Debug)]
 pub struct OldSide {
     client: Client,
-    root: String,
+    root: Arc<SessionRoot>,
     mode: StdMutex<RemovedLinesMode>,
     slots: StdMutex<HashMap<SupportedFileType, Slot>>,
     /// By diff buffer.
@@ -145,9 +145,7 @@ pub struct OldSide {
 }
 
 impl OldSide {
-    pub fn new(client: Client, root: String) -> Self {
-        // A backend only sees an open document as its own under this root.
-        let root = ProjectRoot::new(&root).backend().to_string();
+    pub fn new(client: Client, root: Arc<SessionRoot>) -> Self {
         OldSide {
             client,
             root,
@@ -155,6 +153,11 @@ impl OldSide {
             slots: StdMutex::new(HashMap::new()),
             diffs: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// A backend only sees an open document as its own under this root.
+    fn root(&self) -> &str {
+        self.root.backend()
     }
 
     pub fn mode(&self) -> RemovedLinesMode {
@@ -251,6 +254,11 @@ impl OldSide {
         })
     }
 
+    /// Drops what was loaded for a diff buffer that was closed.
+    pub async fn forget(&self, uri: &Url) {
+        self.diffs.lock().await.remove(uri);
+    }
+
     async fn old_diff(&self, uri: &Url, diff: Arc<ParsedDiff>) -> Option<Arc<OldDiff>> {
         let mut diffs = self.diffs.lock().await;
         if let Some(loaded) = diffs.get(uri) {
@@ -259,7 +267,7 @@ impl OldSide {
                 return loaded.old.clone();
             }
         }
-        let old = tokio::time::timeout(GIT_TIMEOUT, load_old_diff(&self.root, &diff))
+        let old = tokio::time::timeout(GIT_TIMEOUT, load_old_diff(self.root(), &diff))
             .await
             .unwrap_or_else(|_| {
                 warn!("Reading the old side of {} from git timed out", uri);
@@ -344,7 +352,7 @@ impl OldSide {
             let (command, _) = config.command_line(file_type);
             format!("{} crashed {} times", command, crashes)
         } else {
-            match spawn_configured_backend(file_type, &self.root, config) {
+            match spawn_configured_backend(file_type, self.root(), config) {
                 Ok(client) => match client.initialize_for(editor).await {
                     Ok(_) => {
                         client.initialized().await;

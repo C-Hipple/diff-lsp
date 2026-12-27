@@ -6,6 +6,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use diff_lsp::client::{read_message, ClientForBackendServer};
+use diff_lsp::client_context::Startup;
 use diff_lsp::documents::read_source;
 use diff_lsp::lifecycle::MAX_RESTARTS;
 use diff_lsp::old_side::{load_old_diff, RemovedLinesMode, BASE_RETRY_INTERVAL};
@@ -639,6 +640,7 @@ async fn a_base_that_arrives_later_is_found() {
     let review = repo.review("main ... feature");
     let diff = ParsedDiff::parse(&review).unwrap();
     let line = line_of(&diff, "- pub fn gone(x: u32) -> u32 {");
+    let diff = Arc::new(diff);
     let buffer_uri = repo.uri("review");
     let (service, _socket) =
         LspService::new(|client| DiffLsp::new(client, Default::default(), repo.root().to_string()));
@@ -647,7 +649,7 @@ async fn a_base_that_arrives_later_is_found() {
         .diff_map
         .lock()
         .await
-        .insert(buffer_uri.clone(), Arc::new(diff));
+        .insert(buffer_uri.clone(), diff.clone());
     let (backend, _) = fake_backend(vec![("textDocument/hover", json!({"contents": "old"}))]);
     server
         .old_side
@@ -669,6 +671,14 @@ async fn a_base_that_arrives_later_is_found() {
     git(&repo.dir, &["branch", "-m", "elsewhere", "main"]);
     tokio::time::sleep(BASE_RETRY_INTERVAL).await;
     assert!(hover().await.unwrap().is_some());
+
+    // Nothing of a closed buffer is kept.
+    server
+        .did_close(DidCloseTextDocumentParams {
+            text_document: TextDocumentIdentifier::new(buffer_uri.clone()),
+        })
+        .await;
+    assert_eq!(Arc::strong_count(&diff), 1);
 }
 
 /// Answers `initialize` and the first request on a removed line, then exits.
@@ -730,4 +740,69 @@ async fn a_crashed_backend_is_restarted_a_few_times() {
     assert_eq!(answers, MAX_RESTARTS + 1);
     let starts = fs::read_to_string(&starts).unwrap();
     assert_eq!(starts.lines().count() as u32, MAX_RESTARTS + 1);
+}
+
+/// The root and diff come from the client, and lines are 0-based.
+#[tokio::test]
+async fn removed_lines_work_with_lsp_positions() {
+    let repo = Repo::new("lsp-positions");
+    let review = repo.review("main ... feature");
+    let uri = Url::parse("untitled:Review-1").unwrap();
+    let (service, _socket) = LspService::new(|client| {
+        DiffLsp::new(client, Default::default(), String::new())
+            .with_startup(Startup::NoInitFile)
+            .with_command_override("diff-lsp-test-no-such-lsp".to_string(), None)
+    });
+    let server = service.inner();
+    let params = json!({
+        "capabilities": {},
+        "rootUri": Url::from_file_path(repo.root()).unwrap(),
+        "initializationOptions":
+            {"positions": "lsp", "removedLines": "base", "fetchOnStartup": false},
+    });
+    server
+        .initialize(serde_json::from_value(params).unwrap())
+        .await
+        .unwrap();
+    let gone_in_old = json!({"uri": repo.uri("src/lib.rs"), "range": range(7, 7, 11)});
+    let (backend, log) = fake_backend(vec![("textDocument/definition", json!([gone_in_old]))]);
+    server
+        .old_side
+        .set_backend(SupportedFileType::Rust, backend)
+        .await;
+    server
+        .did_open(DidOpenTextDocumentParams {
+            text_document: TextDocumentItem::new(uri.clone(), "diff".into(), 1, review.clone()),
+        })
+        .await;
+
+    let line = |text: &str| review.lines().position(|l| l == text).unwrap() as u32;
+    let result = server
+        .goto_definition(GotoDefinitionParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(line("-     gone(keep())"), 7),
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+        })
+        .await
+        .unwrap();
+    let gone = line("- pub fn gone(x: u32) -> u32 {");
+    assert_eq!(
+        result,
+        Some(GotoDefinitionResponse::Array(vec![Location::new(
+            uri,
+            range(gone, 9, 13)
+        )]))
+    );
+    let log = log.lock().unwrap();
+    let asked = log
+        .iter()
+        .rfind(|m| m["method"] == "textDocument/definition");
+    // `gone(keep())` is line 13 of the old file.
+    assert_eq!(
+        asked.unwrap()["params"]["position"],
+        json!({"line": 12, "character": 5})
+    );
 }

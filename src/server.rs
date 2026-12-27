@@ -19,7 +19,7 @@ use tower_lsp::{Client, LanguageServer};
 
 use anyhow::{anyhow, Result};
 
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use tokio::sync::{Mutex, RwLock};
 
 use crate::backend_config::{split_args, BackendConfig, BackendConfigs};
@@ -27,6 +27,7 @@ use crate::backend_events::{labelled_sender, start_forwarder, BackendEvent, Edit
 use crate::call_hierarchy::{tag_item, untag_item};
 use crate::checkout;
 use crate::client;
+use crate::client_context::{client_root, ClientContext, ClientDocuments, SessionRoot, Startup};
 use crate::diagnostics::{
     map_diagnostics_for_diff, publish_diagnostics_from_notification, DiagnosticsMode,
     DiagnosticsStore,
@@ -36,7 +37,6 @@ use crate::hover::map_hover_range;
 use crate::lifecycle::BackendExits;
 use crate::old_side::{OldSide, OldSideQuery, RemovedLinesMode};
 use crate::parsers::file_header::{diff_git_filename, status_filename};
-use crate::project_root::ProjectRoot;
 use crate::reverse_map::{DiffLocationMapper, DiffLocationsMode, ReverseIndex};
 use crate::symbols;
 use crate::utils::{fetch_on_startup, fetch_origin_nonblocking, get_unique_elements};
@@ -212,9 +212,13 @@ pub struct DiffLsp {
     /// Set from `initializationOptions.backends`.
     backend_configs: std::sync::RwLock<BackendConfigs>,
     pub diff_map: Arc<Mutex<HashMap<Url, Arc<ParsedDiff>>>>,
-    pub root: String, // The project root, without a trailing slash.  ~/diff-lsp for example
-    /// Translates between `root` and the symlink-free root the backends use.
-    project_root: ProjectRoot,
+    /// The project root, and its symlink-free form that the backends use.
+    project_root: Arc<SessionRoot>,
+    startup: Startup,
+    /// Set in `initialize`; see `client_context`.
+    context: OnceLock<ClientContext>,
+    /// The diff buffers as the client last sent them.
+    documents: ClientDocuments,
     /// How backend locations are mapped back into the diff buffer (initializationOptions.diffLocations).
     pub diff_locations_mode: std::sync::Mutex<DiffLocationsMode>,
     /// Latest backend diagnostics per source file.
@@ -285,7 +289,8 @@ impl DiffLsp {
         }
         let backends = Arc::new(RwLock::new(backends));
         let failed_backends = Arc::new(Mutex::new(HashSet::new()));
-        let old_side = Arc::new(OldSide::new(client.clone(), root.clone()));
+        let project_root = Arc::new(SessionRoot::new(&root));
+        let old_side = Arc::new(OldSide::new(client.clone(), project_root.clone()));
         let server = DiffLsp {
             exits: BackendExits::new(client.clone(), backends.clone(), failed_backends.clone()),
             client,
@@ -300,8 +305,10 @@ impl DiffLsp {
             startup_langs: vec![],
             backend_configs: std::sync::RwLock::new(BackendConfigs::default()),
             diff_map: Arc::new(Mutex::new(HashMap::new())),
-            project_root: ProjectRoot::new(&root),
-            root,
+            project_root,
+            startup: Startup::default(),
+            context: OnceLock::new(),
+            documents: ClientDocuments::default(),
             diff_locations_mode: std::sync::Mutex::new(DiffLocationsMode::default()),
             diagnostics: Arc::new(Mutex::new(DiagnosticsStore::new())),
             diagnostics_mode: Arc::new(std::sync::RwLock::new(DiagnosticsMode::default())),
@@ -331,6 +338,13 @@ impl DiffLsp {
     /// A warning to show the user once the client is initialized.
     pub fn with_startup_warning(mut self, warning: Option<String>) -> Self {
         self.startup_warning = Mutex::new(warning);
+        self
+    }
+
+    /// Where the root and the other startup settings came from.  They are
+    /// dropped in `initialize` if the client turns out to provide them itself.
+    pub fn with_startup(mut self, startup: Startup) -> Self {
+        self.startup = startup;
         self
     }
 
@@ -376,7 +390,7 @@ impl DiffLsp {
             if self.get_backend(file_type).await.is_some() {
                 continue;
             }
-            match spawn_configured_backend(file_type, &self.root, &config) {
+            match spawn_configured_backend(file_type, self.root(), &config) {
                 Ok(backend) => {
                     backend.set_notification_handler(labelled_sender(
                         &backend.lsp_command,
@@ -455,7 +469,7 @@ impl DiffLsp {
         }
 
         info!("Lazily starting backend for {:?}", file_type);
-        let backend = match spawn_configured_backend(file_type, &self.root, &config) {
+        let backend = match spawn_configured_backend(file_type, self.root(), &config) {
             Ok(b) => b,
             Err(failure) => {
                 self.report_failure(failure).await;
@@ -492,6 +506,14 @@ impl DiffLsp {
             .insert(file_type, handle.clone());
         self.exits.watch(file_type, &handle);
         Some(handle)
+    }
+
+    fn root(&self) -> &str {
+        self.project_root.given()
+    }
+
+    fn context(&self) -> ClientContext {
+        self.context.get().copied().unwrap_or_default()
     }
 
     async fn get_diff(&self, uri: &Url) -> Option<Arc<ParsedDiff>> {
@@ -546,7 +568,7 @@ impl DiffLsp {
             return None;
         };
         let uri = self.project_root.backend_uri(&source_map.file_name)?;
-        if !checkout::line_matches(&self.root, &source_map) {
+        if !checkout::line_matches(self.root(), &source_map) {
             self.warn_checkout_mismatch(&params.text_document.uri, &source_map.file_name)
                 .await;
             return None;
@@ -569,7 +591,7 @@ impl DiffLsp {
     /// Tells the user the checkout isn't the diff's, once per diff buffer
     /// until it is read again.
     async fn warn_checkout_mismatch(&self, diff_uri: &Url, filename: &str) {
-        let message = checkout::mismatch_message(&self.root, filename);
+        let message = checkout::mismatch_message(self.root(), filename);
         info!("{}", message);
         if self.checkout_warned.lock().await.insert(diff_uri.clone()) {
             self.client
@@ -636,11 +658,11 @@ impl DiffLsp {
         let Some(diff) = self.get_diff(diff_uri).await else {
             return Some(locs);
         };
-        let diff = checkout::keep_matching_lines(&diff, &self.root, |_| true);
+        let diff = checkout::keep_matching_lines(&diff, self.root(), |_| true);
         let index = ReverseIndex::from_diff(&diff);
         let mapper = DiffLocationMapper {
             index: &index,
-            root: &self.root,
+            root: self.root(),
             diff_uri,
         };
         Some(mapper.map_locations(locs, mode))
@@ -657,11 +679,11 @@ impl DiffLsp {
         let Some(diff) = self.get_diff(diff_uri).await else {
             return Some(resp);
         };
-        let diff = checkout::keep_matching_lines(&diff, &self.root, |_| true);
+        let diff = checkout::keep_matching_lines(&diff, self.root(), |_| true);
         let index = ReverseIndex::from_diff(&diff);
         let mapper = DiffLocationMapper {
             index: &index,
-            root: &self.root,
+            root: self.root(),
             diff_uri,
         };
         Some(mapper.map_definition_response(resp, mode))
@@ -686,7 +708,7 @@ impl DiffLsp {
             &self.diff_map,
             &self.diagnostics,
             self.diagnostics_mode(),
-            &self.root,
+            self.root(),
             Some(uri),
         )
         .await;
@@ -785,6 +807,10 @@ impl DiffLsp {
     /// Re-reads and parses a diff buffer.  With `only_if_open`, a buffer that
     /// was closed in the meantime stays closed.
     async fn refresh_file(&self, uri: &Url, only_if_open: bool) -> Option<Arc<ParsedDiff>> {
+        let context = self.context();
+        if context.client_text {
+            return self.refresh_from_client_text(uri).await;
+        }
         let real_path = uri
             .to_file_path()
             .unwrap_or_else(|_| PathBuf::from(uri.path()));
@@ -797,7 +823,7 @@ impl DiffLsp {
                 return None;
             }
         };
-        if let Some(diff) = ParsedDiff::parse(&contents) {
+        if let Some(diff) = context.parse(&contents, None) {
             let diff = Arc::new(diff);
             self.checkout_warned.lock().await.remove(uri);
             let mut diff_map = self.diff_map.lock().await;
@@ -815,11 +841,54 @@ impl DiffLsp {
             None
         }
     }
+
+    /// Parses the text the client last sent.  A buffer that is closed or no
+    /// longer a diff loses its mapping and its diagnostics.
+    async fn refresh_from_client_text(&self, uri: &Url) -> Option<Arc<ParsedDiff>> {
+        let mut diff_map = self.diff_map.lock().await;
+        // Read under the lock: handlers run concurrently, and an older text
+        // must not replace a newer one.
+        let diff = self
+            .documents
+            .get(uri)
+            .and_then(|d| self.context().parse(&d.text, Some(&d.language_id)))
+            .map(Arc::new);
+        if let Some(diff) = diff {
+            diff_map.insert(uri.clone(), Arc::clone(&diff));
+            drop(diff_map);
+            self.checkout_warned.lock().await.remove(uri);
+            return Some(diff);
+        }
+        let had_diff = diff_map.remove(uri).is_some();
+        drop(diff_map);
+        if had_diff {
+            self.clear_diagnostics(uri).await;
+        }
+        None
+    }
+
+    async fn clear_diagnostics(&self, uri: &Url) {
+        if self.diagnostics_mode() != DiagnosticsMode::Off {
+            self.client
+                .publish_diagnostics(uri.clone(), vec![], None)
+                .await;
+        }
+    }
 }
 
 #[tower_lsp::async_trait]
 impl LanguageServer for DiffLsp {
     async fn initialize(&self, params: InitializeParams) -> LspResult<InitializeResult> {
+        let (context, startup) = ClientContext::new(&params, self.startup);
+        info!("Client context: {:?}, {:?}", context, startup);
+        let _ = self.context.set(context);
+        let has_init_file = startup != Startup::NoInitFile;
+        if !has_init_file {
+            self.project_root.set_from_client(&client_root(&params));
+            info!("Using the client's root {:?}", self.root());
+            // It's about the init file's worktree.
+            self.startup_warning.lock().await.take();
+        }
         let mode =
             DiffLocationsMode::from_initialization_options(params.initialization_options.as_ref());
         info!("diffLocations mode: {:?}", mode);
@@ -830,7 +899,12 @@ impl LanguageServer for DiffLsp {
         if let Ok(mut m) = self.diagnostics_mode.write() {
             *m = diagnostics_mode;
         }
-        if let Some(repo) = &self.startup_fetch_repo {
+        let fetch_repo = if has_init_file {
+            self.startup_fetch_repo.as_deref()
+        } else {
+            Some(self.root())
+        };
+        if let Some(repo) = fetch_repo {
             if fetch_on_startup(params.initialization_options.as_ref()) {
                 // Best effort; failures are logged inside.
                 let _ = fetch_origin_nonblocking(repo);
@@ -851,7 +925,9 @@ impl LanguageServer for DiffLsp {
                 params.initialization_options.as_ref(),
             ));
         info!("Starting initialize");
-        self.spawn_startup_backends().await;
+        if has_init_file {
+            self.spawn_startup_backends().await;
+        }
         let mut initializing = tokio::task::JoinSet::new();
         for (file_type, backend) in self.all_backends().await {
             info!(
@@ -889,6 +965,7 @@ impl LanguageServer for DiffLsp {
                 version: Some("0.1.0".to_string()),
             }),
             capabilities: ServerCapabilities {
+                text_document_sync: Some(context.sync_options().into()),
                 execute_command_provider: Some(ExecuteCommandOptions {
                     commands: SUPPORTED_COMMANDS.iter().map(|c| c.to_string()).collect(),
                     ..Default::default()
@@ -958,10 +1035,10 @@ impl LanguageServer for DiffLsp {
                 info!("Finished refresh of {:?}", key);
             }
             self.sync_and_start_backends(&diffs).await;
-            fetch_origin_nonblocking(&self.root);
+            fetch_origin_nonblocking(self.root());
             Ok(None)
         } else if params.command == "fetch" {
-            if let Some(mut child) = fetch_origin_nonblocking(&self.root) {
+            if let Some(mut child) = fetch_origin_nonblocking(self.root()) {
                 let _ = child.wait().await;
             }
             Ok(None)
@@ -999,8 +1076,9 @@ impl LanguageServer for DiffLsp {
         });
         if let Some(hover) = hover.as_mut() {
             if let (Some(range), Some(diff)) = (hover.range, self.get_diff(&diff_uri).await) {
-                let diff =
-                    checkout::keep_matching_lines(&diff, &self.root, |f| f == source_map.file_name);
+                let diff = checkout::keep_matching_lines(&diff, self.root(), |f| {
+                    f == source_map.file_name
+                });
                 hover.range = map_hover_range(&diff, line, &source_map, range);
             }
         }
@@ -1008,6 +1086,7 @@ impl LanguageServer for DiffLsp {
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
+        self.documents.open(&params.text_document);
         if let Some(diff) = self.refresh_file(&params.text_document.uri, false).await {
             self.sync_and_start_backends(&[diff]).await;
         }
@@ -1017,17 +1096,29 @@ impl LanguageServer for DiffLsp {
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
-        info!("Calling did_change {:?}", params)
+        debug!("Calling did_change {:?}", params.text_document);
+        let uri = params.text_document.uri.clone();
+        if !self.context().client_text || !self.documents.change(params) {
+            return;
+        }
+        let diff = self.refresh_file(&uri, true).await;
+        // Even if it has the same files: a new diff often means that they
+        // changed on disk.  Nothing is sent for those that didn't.
+        self.sync_and_start_backends(diff.as_slice()).await;
+        self.publish_diagnostics_for(&uri).await;
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
         info!("Calling did_close {:?}", params);
         let uri = params.text_document.uri;
+        self.documents.close(&uri);
         let was_open = self.diff_map.lock().await.remove(&uri).is_some();
-        if was_open && self.diagnostics_mode() != DiagnosticsMode::Off {
-            self.client.publish_diagnostics(uri, vec![], None).await;
+        if was_open {
+            self.clear_diagnostics(&uri).await;
         }
         self.sync_documents().await;
+        // Last, as it waits for git if a base commit is being looked up.
+        self.old_side.forget(&uri).await;
     }
 
     async fn references(&self, params: ReferenceParams) -> LspResult<Option<Vec<Location>>> {
@@ -1277,7 +1368,7 @@ impl LanguageServer for DiffLsp {
             None => return Ok(None),
         };
 
-        let diff = checkout::keep_matching_lines(&diff, &self.root, |_| true);
+        let diff = checkout::keep_matching_lines(&diff, self.root(), |_| true);
 
         // Fetch backend symbols for every file in the diff we have a backend for.
         // A failing backend just leaves that file without children.

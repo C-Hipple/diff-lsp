@@ -9,6 +9,7 @@ pub mod backend_events;
 pub mod call_hierarchy;
 pub mod checkout;
 pub mod client;
+pub mod client_context;
 pub mod diagnostics;
 pub mod documents;
 pub mod folding;

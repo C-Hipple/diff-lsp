@@ -13,4 +13,4 @@ It provides integration with:
 Other Editors
 -------------
 
-Since ``diff-lsp`` follows the Language Server Protocol, it can theoretically be used with any editor that supports LSP, provided a client-side wrapper is written to handle the initialization tempfile and URI mapping.
+Since ``diff-lsp`` follows the Language Server Protocol, it can theoretically be used with any editor that supports LSP. Set ``"positions": "lsp"`` in ``initializationOptions``; see :doc:`configuration`.

@@ -3,11 +3,13 @@
 Initialization
 --------------
 
-``diff-lsp`` initializes itself from an initialization file that contains the context for the current diff session. It looks for one in this order:
+A standard LSP client that sets ``"positions": "lsp"`` in its ``initializationOptions`` needs no initialization file: see `Standard LSP clients`_.
+
+Other clients initialize ``diff-lsp`` from an initialization file that contains the context for the current diff session. It looks for one in this order:
 
 1. An explicit path passed on the command line: ``diff-lsp --init <path>``, ``--init=<path>``, or a bare positional ``diff-lsp <path>``. ``--init`` wins if both are given.
 2. The ``DIFF_LSP_INIT_FILE`` environment variable.
-3. The most recent file matching ``diff_lsp_*`` in the system temp directory (``$TMPDIR`` if set, which Emacs uses on macOS) or in ``/tmp``. If both have one, the newest wins.
+3. The most recent file matching ``diff_lsp_*`` in the system temp directory (``$TMPDIR`` if set, which Emacs uses on macOS) or in ``/tmp``. If both have one, the newest wins. It may be left over from another session, so it is skipped with ``"positions": "lsp"``.
 
 An explicit path is the most reliable option when several editors or sessions run at the same time.
 
@@ -47,8 +49,18 @@ Initialization Options
 
    {"diagnostics": "visible"}
 
+* ``positions``: how lines are counted in requests and results.
+
+  * ``"legacy"`` (default): 1-based lines of the initialization file, headers included.
+  * ``"lsp"``: 0-based lines of the document text the client sent, as the LSP spec says.
+
+* ``diffType``: ``"code-review"``, ``"my-code-review"`` or ``"magit-status"``; how to read text that has no ``Type:`` header.
 * ``fetchOnStartup``: whether to run ``git fetch origin`` in the background at startup.
   ``true`` (default) or ``false``. The ``refresh`` and ``fetch`` commands always fetch.
+* ``removedLines``: what to return for hover, definition, type definition and references on removed lines.
+
+  * ``off`` (default): nothing.
+  * ``base``: look them up in the files as of the commit the diff was made against. This starts a second backend process per language, on the first such request. See the README for how the commit is found.
 * ``backends``: configures the backend LSP of each language. The keys are ``rust``, ``go``, ``python``, ``typescript``, ``javascript``, ``c``, ``cpp``, ``java``, ``ruby`` and ``haskell``. Unset options keep their defaults.
 
   * ``command``: the program to run, a name on ``PATH`` or an absolute path.
@@ -66,6 +78,18 @@ Initialization Options
        "ruby": {"enabled": false}
      }
    }
+
+Standard LSP clients
+--------------------
+
+With ``"positions": "lsp"``, everything comes from the client:
+
+* The project root is ``rootUri``, else the first workspace folder, else ``rootPath``. To use a worktree, make it the root. An initialization file named explicitly overrides this.
+* The diff is the text of ``textDocument/didOpen``, kept up to date by full-text ``didChange``. The document doesn't have to be a file.
+* The type of diff is the text's ``Type:`` header, else the document's ``languageId`` if it is one of the ``diffType`` values, else the ``diffType`` option.
+* Backends are started on demand for the languages in the diff.
+
+The same happens, but with 1-based lines, for a client that doesn't set ``positions`` when there is no initialization file.
 
 Worktree Integration
 --------------------
@@ -109,7 +133,8 @@ Configure it via ``initializationOptions``:
 
 ``LocationLink`` results map ``targetUri``, ``targetSelectionRange`` and ``targetRange`` (if the
 end of the target range is not visible in the diff it collapses to the selection start).
-Locations outside the project ``Root`` and removed lines are never mapped.
+Locations outside the project ``Root`` are never mapped, and removed lines
+only for requests made on a removed line with ``"removedLines": "base"``.
 
 Emacs (lsp-mode) example:
 
