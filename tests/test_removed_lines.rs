@@ -933,3 +933,67 @@ async fn a_starting_backend_does_not_hold_up_other_requests() {
     let folds = tokio::time::timeout(std::time::Duration::from_secs(10), reply(10)).await;
     assert!(folds.expect("folding is stuck").is_array());
 }
+
+/// Each language's backend may have the files of another version of the diff.
+#[tokio::test]
+async fn closing_a_refreshed_diff_closes_its_files_in_every_backend() {
+    let repo = Repo::new("close-refreshed");
+    fs::write(repo.dir.join("a.go"), "package a\n").unwrap();
+    git(&repo.dir, &["add", "."]);
+    git(&repo.dir, &["commit", "-q", "-m", "go"]);
+    let buffer = repo.dir.join("review");
+    let hunk = |file: &str, line: &str| {
+        format!(
+            "diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -1,1 +0,0 @@\n-{line}\n"
+        )
+    };
+    let text = hunk("src/lib.rs", "mod helper;") + &hunk("a.go", "package a");
+    fs::write(&buffer, &text).unwrap();
+    let uri = Url::from_file_path(&buffer).unwrap();
+    // Without the socket: messages to a client that reads none would block.
+    let (service, _) = LspService::new(|client| {
+        DiffLsp::new(client, Default::default(), repo.root().to_string())
+            .with_command_override("diff-lsp-test-no-such-lsp".to_string(), None)
+    });
+    let server = service.inner();
+    server.old_side.set_mode(RemovedLinesMode::Base);
+    let mut logs = vec![];
+    for (file_type, line) in [(SupportedFileType::Rust, 5), (SupportedFileType::Go, 10)] {
+        let answer = json!({"contents": "old"});
+        let (backend, log) = fake_backend(vec![("textDocument/hover", answer)]);
+        server.old_side.set_backend(file_type, backend).await;
+        logs.push(log);
+        // Parsed anew each time.
+        server
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem::new(uri.clone(), "diff".into(), 1, String::new()),
+            })
+            .await;
+        let params = HoverParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier::new(uri.clone()),
+                position: Position::new(line, 3),
+            },
+            work_done_progress_params: Default::default(),
+        };
+        assert!(server.hover(params).await.unwrap().is_some());
+    }
+    server
+        .did_close(DidCloseTextDocumentParams {
+            text_document: TextDocumentIdentifier::new(uri.clone()),
+        })
+        .await;
+    for log in logs {
+        let closed = || {
+            let log = log.lock().unwrap();
+            log.iter().any(|m| m["method"] == "textDocument/didClose")
+        };
+        for _ in 0..200 {
+            if closed() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(closed());
+    }
+}
