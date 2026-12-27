@@ -57,6 +57,10 @@ Initialization Options
 * ``diffType``: ``"code-review"``, ``"my-code-review"`` or ``"magit-status"``; how to read text that has no ``Type:`` header.
 * ``fetchOnStartup``: whether to run ``git fetch origin`` in the background at startup.
   ``true`` (default) or ``false``. The ``refresh`` and ``fetch`` commands always fetch.
+* ``removedLines``: what to return for hover, definition, type definition and references on removed lines.
+
+  * ``off`` (default): nothing.
+  * ``base``: look them up in the files as of the commit the diff was made against. This starts a second backend process per language, on the first such request. See the README for how the commit is found.
 * ``backends``: configures the backend LSP of each language. The keys are ``rust``, ``go``, ``python``, ``typescript``, ``javascript``, ``c``, ``cpp``, ``java``, ``ruby`` and ``haskell``. Unset options keep their defaults.
 
   * ``command``: the program to run, a name on ``PATH`` or an absolute path.
@@ -129,7 +133,8 @@ Configure it via ``initializationOptions``:
 
 ``LocationLink`` results map ``targetUri``, ``targetSelectionRange`` and ``targetRange`` (if the
 end of the target range is not visible in the diff it collapses to the selection start).
-Locations outside the project ``Root`` and removed lines are never mapped.
+Locations outside the project ``Root`` are never mapped, and removed lines
+only for requests made on a removed line with ``"removedLines": "base"``.
 
 Emacs (lsp-mode) example:
 

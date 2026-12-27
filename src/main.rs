@@ -156,6 +156,11 @@ fn scan_for_init_file() -> Option<InitFile> {
         .ok()
 }
 
+/// How many messages are handled at once.  Handlers mostly wait for backends,
+/// some for one that is starting; tower-lsp's default of 4 would let a few of
+/// those block everything else, cancellations included.
+const MAX_REQUESTS: usize = 64;
+
 #[tokio::main]
 async fn main() {
     if let Err(e) = initialize_logger() {
@@ -214,7 +219,7 @@ async fn main() {
     let backends = diff_lsp_service.inner().backends.clone();
     let old_side = diff_lsp_service.inner().old_side.clone();
     let stop = StopSignal::default();
-    let server = Server::new(stop.reader(stdin), stdout, socket);
+    let server = Server::new(stop.reader(stdin), stdout, socket).concurrency_level(MAX_REQUESTS);
     stop.run(server.serve(stop.service(diff_lsp_service))).await;
     tokio::join!(shutdown_backends(&backends), old_side.shutdown());
     info!("Goodbye world.");

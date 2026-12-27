@@ -1123,6 +1123,8 @@ impl LanguageServer for DiffLsp {
             self.clear_diagnostics(&uri).await;
         }
         self.sync_documents().await;
+        // Last, as it waits for git if a base commit is being looked up.
+        self.old_side.forget(&uri).await;
     }
 
     async fn references(&self, params: ReferenceParams) -> LspResult<Option<Vec<Location>>> {

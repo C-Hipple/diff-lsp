@@ -254,6 +254,11 @@ impl OldSide {
         })
     }
 
+    /// Drops what was loaded for a diff buffer that was closed.
+    pub async fn forget(&self, uri: &Url) {
+        self.diffs.lock().await.remove(uri);
+    }
+
     async fn old_diff(&self, uri: &Url, diff: Arc<ParsedDiff>) -> Option<Arc<OldDiff>> {
         let mut diffs = self.diffs.lock().await;
         if let Some(loaded) = diffs.get(uri) {

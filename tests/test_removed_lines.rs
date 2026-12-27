@@ -640,6 +640,7 @@ async fn a_base_that_arrives_later_is_found() {
     let review = repo.review("main ... feature");
     let diff = ParsedDiff::parse(&review).unwrap();
     let line = line_of(&diff, "- pub fn gone(x: u32) -> u32 {");
+    let diff = Arc::new(diff);
     let buffer_uri = repo.uri("review");
     let (service, _socket) =
         LspService::new(|client| DiffLsp::new(client, Default::default(), repo.root().to_string()));
@@ -648,7 +649,7 @@ async fn a_base_that_arrives_later_is_found() {
         .diff_map
         .lock()
         .await
-        .insert(buffer_uri.clone(), Arc::new(diff));
+        .insert(buffer_uri.clone(), diff.clone());
     let (backend, _) = fake_backend(vec![("textDocument/hover", json!({"contents": "old"}))]);
     server
         .old_side
@@ -670,6 +671,14 @@ async fn a_base_that_arrives_later_is_found() {
     git(&repo.dir, &["branch", "-m", "elsewhere", "main"]);
     tokio::time::sleep(BASE_RETRY_INTERVAL).await;
     assert!(hover().await.unwrap().is_some());
+
+    // Nothing of a closed buffer is kept.
+    server
+        .did_close(DidCloseTextDocumentParams {
+            text_document: TextDocumentIdentifier::new(buffer_uri.clone()),
+        })
+        .await;
+    assert_eq!(Arc::strong_count(&diff), 1);
 }
 
 /// Answers `initialize` and the first request on a removed line, then exits.
