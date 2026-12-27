@@ -23,10 +23,10 @@ use tower_lsp::lsp_types::request::GotoTypeDefinitionParams;
 use tower_lsp::lsp_types::*;
 use tower_lsp::Client;
 
-use crate::backend_config::BackendConfigs;
+use crate::backend_config::BackendConfig;
 use crate::backend_events::EditorSupport;
 use crate::client::ClientForBackendServer;
-use crate::documents::{read_source, DocumentEvent, OpenDocuments};
+use crate::documents::read_source;
 use crate::lifecycle::{crash_count, MAX_RESTARTS};
 use crate::parsers::utils::{delta_marker_width, InputLineNumber, LineType, ParsedDiff};
 use crate::project_root::ProjectRoot;
@@ -75,15 +75,14 @@ impl RemovedLinesMode {
     }
 }
 
+#[derive(Debug)]
 struct RunningBackend {
     client: ClientForBackendServer,
-    started: Instant,
     /// How often it crashed before this start.
     crashes: u32,
     /// Whether it has given a non-empty result.
     warm: std::sync::atomic::AtomicBool,
-    documents: OpenDocuments,
-    /// The diff `documents` is for.
+    /// The diff whose files are open in it.
     synced: Option<Arc<OldDiff>>,
 }
 
@@ -91,10 +90,8 @@ impl RunningBackend {
     fn new(client: ClientForBackendServer, crashes: u32) -> Self {
         RunningBackend {
             client,
-            started: Instant::now(),
             crashes,
             warm: false.into(),
-            documents: OpenDocuments::default(),
             synced: None,
         }
     }
@@ -106,26 +103,18 @@ impl RunningBackend {
 
     /// Makes the open documents those of `old`.
     async fn sync(&mut self, file_type: SupportedFileType, old: Arc<OldDiff>) {
-        let texts = old.overlays(file_type);
-        let wanted: Vec<Url> = texts.keys().cloned().collect();
-        let events = self
-            .documents
-            .reconcile(file_type, &wanted, |uri| texts.get(uri).cloned());
-        for event in events {
-            // Nothing was saved to disk, and diagnostics aren't used.
-            if matches!(event, DocumentEvent::Save(_)) {
-                continue;
-            }
-            if let Err(e) = self.client.notify_document_event(&event).await {
-                warn!("Old-side {}: {}", self.client.lsp_command, e);
-                return;
-            }
+        match self
+            .client
+            .sync_texts(file_type, &old.overlays(file_type))
+            .await
+        {
+            Ok(()) => self.synced = Some(old),
+            Err(e) => warn!("Old-side {}: {}", self.client.lsp_command, e),
         }
-        self.synced = Some(old);
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 enum BackendState {
     #[default]
     NotStarted,
@@ -136,6 +125,7 @@ enum BackendState {
 
 type Slot = Arc<RwLock<BackendState>>;
 
+#[derive(Debug)]
 struct LoadedDiff {
     from: Arc<ParsedDiff>,
     /// `None` if no base commit matched.
@@ -144,24 +134,14 @@ struct LoadedDiff {
 }
 
 /// The old side of the diffs in one project root.
+#[derive(Debug)]
 pub struct OldSide {
     client: Client,
     root: String,
     mode: StdMutex<RemovedLinesMode>,
-    /// Same as for the normal backends.
-    config: StdMutex<(BackendConfigs, EditorSupport)>,
     slots: StdMutex<HashMap<SupportedFileType, Slot>>,
     /// By diff buffer.
     diffs: Mutex<HashMap<Url, LoadedDiff>>,
-}
-
-impl std::fmt::Debug for OldSide {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OldSide")
-            .field("root", &self.root)
-            .field("mode", &self.mode())
-            .finish()
-    }
 }
 
 impl OldSide {
@@ -172,29 +152,24 @@ impl OldSide {
             client,
             root,
             mode: StdMutex::new(RemovedLinesMode::default()),
-            config: StdMutex::default(),
             slots: StdMutex::new(HashMap::new()),
             diffs: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn mode(&self) -> RemovedLinesMode {
-        *self.mode.lock().unwrap_or_else(|e| e.into_inner())
+        *self.mode.lock().unwrap()
     }
 
     pub fn set_mode(&self, mode: RemovedLinesMode) {
         info!("Removed lines mode: {:?}", mode);
-        *self.mode.lock().unwrap_or_else(|e| e.into_inner()) = mode;
-    }
-
-    pub fn configure(&self, configs: BackendConfigs, editor: EditorSupport) {
-        *self.config.lock().unwrap_or_else(|e| e.into_inner()) = (configs, editor);
+        *self.mode.lock().unwrap() = mode;
     }
 
     /// Stops the running backends.
     pub async fn shutdown(&self) {
         let slots: Vec<Slot> = {
-            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let mut slots = self.slots.lock().unwrap();
             slots.drain().map(|(_, slot)| slot).collect()
         };
         let mut tasks = tokio::task::JoinSet::new();
@@ -213,7 +188,7 @@ impl OldSide {
     }
 
     fn slot(&self, file_type: SupportedFileType) -> Slot {
-        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slots = self.slots.lock().unwrap();
         slots.entry(file_type).or_default().clone()
     }
 
@@ -225,12 +200,15 @@ impl OldSide {
 
     /// Prepares a request at `params`, a position in `diff`'s buffer.  `None`
     /// if that isn't on a removed line, the base commit of the diff can't be
-    /// found or the language's backend doesn't start.
+    /// found or the language's backend doesn't start.  `config` and `editor`
+    /// are what the normal backends are started with.
     pub async fn query(
         self: &Arc<Self>,
         diff: Arc<ParsedDiff>,
         params: &TextDocumentPositionParams,
         mode: DiffLocationsMode,
+        config: impl FnOnce(SupportedFileType) -> BackendConfig,
+        editor: EditorSupport,
     ) -> Option<OldSideQuery> {
         let input = InputLineNumber::new(params.position.line);
         let (filename, line) = diff.lines_map.get(&input)?;
@@ -246,13 +224,16 @@ impl OldSide {
 
         let diff_uri = params.text_document.uri.clone();
         let filename = filename.clone();
+        let config = config(file_type);
         let this = self.clone();
         // A task of its own, so that an editor cancelling the request (e.g. a
         // hover when the cursor moves) doesn't stop a backend that's starting.
         let (old, uri, backend) = tokio::spawn(async move {
             let old = this.old_diff(&diff_uri, diff).await?;
             let uri = old.old_uri(&filename)?;
-            let backend = this.synced_backend(file_type, &old).await?;
+            let backend = this
+                .synced_backend(file_type, &old, &config, &editor)
+                .await?;
             Some((old, uri, backend))
         })
         .await
@@ -300,6 +281,8 @@ impl OldSide {
         &self,
         file_type: SupportedFileType,
         old: &Arc<OldDiff>,
+        config: &BackendConfig,
+        editor: &EditorSupport,
     ) -> Option<OwnedRwLockReadGuard<BackendState, RunningBackend>> {
         let slot = self.slot(file_type);
         let state = slot.clone().read_owned().await;
@@ -322,7 +305,7 @@ impl OldSide {
             _ => None,
         };
         if let Some(crashes) = crashes {
-            *state = match self.start(file_type, crashes).await {
+            *state = match self.start(file_type, crashes, config, editor).await {
                 Some(client) => {
                     BackendState::Running(Box::new(RunningBackend::new(client, crashes)))
                 }
@@ -349,11 +332,9 @@ impl OldSide {
         &self,
         file_type: SupportedFileType,
         crashes: u32,
+        config: &BackendConfig,
+        editor: &EditorSupport,
     ) -> Option<ClientForBackendServer> {
-        let (config, editor) = {
-            let config = self.config.lock().unwrap_or_else(|e| e.into_inner());
-            (config.0.get(file_type), config.1.clone())
-        };
         if config.disabled {
             info!("Backend for {:?} is disabled", file_type);
             return None;
@@ -363,8 +344,8 @@ impl OldSide {
             let (command, _) = config.command_line(file_type);
             format!("{} crashed {} times", command, crashes)
         } else {
-            match spawn_configured_backend(file_type, &self.root, &config) {
-                Ok(client) => match client.initialize_for(&editor).await {
+            match spawn_configured_backend(file_type, &self.root, config) {
+                Ok(client) => match client.initialize_for(editor).await {
                     Ok(_) => {
                         client.initialized().await;
                         return Some(client);
@@ -403,7 +384,8 @@ impl OldSideQuery {
         F: Future<Output = anyhow::Result<Option<T>>>,
     {
         use std::sync::atomic::Ordering;
-        let give_up = (Instant::now() + WARMUP_RETRY).min(self.backend.started + WARMUP);
+        let warmup_left = WARMUP.saturating_sub(self.backend.client.uptime());
+        let give_up = Instant::now() + WARMUP_RETRY.min(warmup_left);
         loop {
             match request().await {
                 Ok(Some(result)) => {
@@ -457,14 +439,8 @@ impl OldSideQuery {
             text_document_position_params: self.position.clone(),
             ..params
         };
-        let locations = self
-            .ask(|| async {
-                let response = self.backend.client.goto_definition(&params).await?;
-                Ok(definition_locations(response))
-            })
-            .await?;
-        self.map_locations(locations)
-            .map(GotoDefinitionResponse::Array)
+        self.definition(|| self.backend.client.goto_definition(&params))
+            .await
     }
 
     pub async fn goto_type_definition(
@@ -475,10 +451,18 @@ impl OldSideQuery {
             text_document_position_params: self.position.clone(),
             ..params
         };
+        self.definition(|| self.backend.client.goto_type_definition(&params))
+            .await
+    }
+
+    async fn definition<F>(&self, mut request: impl FnMut() -> F) -> Option<GotoDefinitionResponse>
+    where
+        F: Future<Output = anyhow::Result<Option<GotoDefinitionResponse>>>,
+    {
         let locations = self
-            .ask(|| async {
-                let response = self.backend.client.goto_type_definition(&params).await?;
-                Ok(definition_locations(response))
+            .ask(|| {
+                let response = request();
+                async move { Ok(definition_locations(response.await?)) }
             })
             .await?;
         self.map_locations(locations)

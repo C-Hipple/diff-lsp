@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use diff_lsp::backend_config::BackendConfigs;
 use diff_lsp::client::{read_message, ClientForBackendServer};
 use diff_lsp::documents::read_source;
 use diff_lsp::lifecycle::MAX_RESTARTS;
@@ -288,6 +287,34 @@ async fn a_base_that_does_not_match_is_not_used() {
     assert!(load_old_diff("/", &diff).await.is_none());
 }
 
+/// With `main` checked out where `feature` branched off, both heads have the
+/// same merge base, but only one has the rename.
+#[tokio::test]
+async fn renames_are_found_from_a_checkout_of_the_base() {
+    let repo = Repo::new("at-base");
+    git(&repo.dir, &["checkout", "-q", "main"]);
+    git(&repo.dir, &["reset", "-q", "--hard", "HEAD~1"]);
+    let diff = ParsedDiff::parse(&repo.review("main ... feature")).unwrap();
+    let old = load_old_diff(repo.root(), &diff).await.unwrap();
+    assert_eq!(old.old_uri("src/helper.rs"), Some(repo.uri("src/util.rs")));
+}
+
+#[tokio::test]
+async fn uncommitted_renames_are_found() {
+    let repo = Repo::new("staged-rename");
+    git(&repo.dir, &["mv", "src/helper.rs", "src/moved.rs"]);
+    let diff = "Type: magit-status\n\nrenamed    src/helper.rs -> src/moved.rs\n\
+                @@ -3,2 +3,1 @@\n pub fn c() {}\n-pub fn e() {}\n";
+    fs::write(
+        repo.dir.join("src/moved.rs"),
+        NEW_UTIL.replace("pub fn e() {}\n", ""),
+    )
+    .unwrap();
+    let diff = ParsedDiff::parse(diff).unwrap();
+    let old = load_old_diff(repo.root(), &diff).await.unwrap();
+    assert_eq!(old.old_uri("src/moved.rs"), Some(repo.uri("src/helper.rs")));
+}
+
 /// A diff of uncommitted changes is against HEAD, even if the merge base also
 /// has the lines it shows.
 #[tokio::test]
@@ -344,6 +371,24 @@ async fn a_delta_washed_diff_matches_its_base() {
     let diff = ParsedDiff::parse(diff).unwrap();
     let old = load_old_diff(repo.root(), &diff).await.unwrap();
     assert_eq!(old.old_uri("a.go"), Some(repo.uri("a.go")));
+
+    // delta's own prefix is wider than the buffer's marker.
+    let diff_uri = Url::parse("file:///tmp/review").unwrap();
+    let removed = "2 ⋮    │-    return";
+    let start = removed[..removed.find('-').unwrap() + 1].chars().count() as u32;
+    assert_eq!(
+        old.map_locations(
+            SupportedFileType::Go,
+            vec![Location::new(repo.uri("a.go"), range(1, 0, 1))],
+            &diff_uri,
+            DiffLocationsMode::Both,
+            read_source,
+        ),
+        vec![Location::new(
+            diff_uri.clone(),
+            range(line_of(&diff, removed), start, start + 1)
+        )]
+    );
 }
 
 #[tokio::test]
@@ -654,8 +699,12 @@ async fn a_crashed_backend_is_restarted_a_few_times() {
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     let starts = repo.dir.join("starts");
 
-    let (service, _socket) =
-        LspService::new(|client| DiffLsp::new(client, Default::default(), repo.root().to_string()));
+    let (service, _socket) = LspService::new(|client| {
+        DiffLsp::new(client, Default::default(), repo.root().to_string()).with_command_override(
+            script.display().to_string(),
+            Some(starts.display().to_string()),
+        )
+    });
     let server = service.inner();
     let line = line_of(&diff, "- pub fn gone(x: u32) -> u32 {");
     server
@@ -663,11 +712,6 @@ async fn a_crashed_backend_is_restarted_a_few_times() {
         .lock()
         .await
         .insert(buffer_uri.clone(), Arc::new(diff));
-    let options = json!({"backends": {"rust": {"command": script, "args": [starts]}}});
-    server.old_side.configure(
-        BackendConfigs::from_initialization_options(Some(&options)),
-        Default::default(),
-    );
     server.old_side.set_mode(RemovedLinesMode::Base);
 
     let mut answers = 0;

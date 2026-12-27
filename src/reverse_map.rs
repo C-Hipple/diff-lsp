@@ -133,7 +133,8 @@ impl DiffLocationMapper<'_> {
 
     /// Apply `mode` to a list of locations (used for references).
     pub fn map_locations(&self, locs: Vec<Location>, mode: DiffLocationsMode) -> Vec<Location> {
-        combine(locs, mode, |l| self.map_location(l))
+        let pairs = locs.into_iter().map(|l| (self.map_location(&l), Some(l)));
+        combine(pairs.collect(), mode)
     }
 
     pub fn map_links(
@@ -141,7 +142,8 @@ impl DiffLocationMapper<'_> {
         links: Vec<LocationLink>,
         mode: DiffLocationsMode,
     ) -> Vec<LocationLink> {
-        combine(links, mode, |l| self.map_link(l))
+        let pairs = links.into_iter().map(|l| (self.map_link(&l), Some(l)));
+        combine(pairs.collect(), mode)
     }
 
     /// Apply `mode` to a goto-(type-)definition response.  When nothing maps
@@ -171,39 +173,24 @@ impl DiffLocationMapper<'_> {
     }
 }
 
-/// Shared ordering/dedup logic for locations and location links.
-fn combine<T, F>(items: Vec<T>, mode: DiffLocationsMode, map: F) -> Vec<T>
-where
-    T: Clone + PartialEq,
-    F: Fn(&T) -> Option<T>,
-{
-    let mut out: Vec<T> = Vec::with_capacity(items.len() * 2);
-    let push = |out: &mut Vec<T>, item: T| {
-        if !out.contains(&item) {
-            out.push(item);
+/// Shared ordering/dedup logic for locations and location links.  Each result
+/// comes as its diff location and its source location, where it has them.
+pub(crate) fn combine<T: PartialEq>(
+    results: Vec<(Option<T>, Option<T>)>,
+    mode: DiffLocationsMode,
+) -> Vec<T> {
+    let picked: Vec<T> = match mode {
+        DiffLocationsMode::Off => results.into_iter().filter_map(|(_, s)| s).collect(),
+        DiffLocationsMode::Prefer => results.into_iter().filter_map(|(d, s)| d.or(s)).collect(),
+        DiffLocationsMode::Both => {
+            let (in_diff, in_source): (Vec<_>, Vec<_>) = results.into_iter().unzip();
+            in_diff.into_iter().chain(in_source).flatten().collect()
         }
     };
-    match mode {
-        DiffLocationsMode::Off => {
-            for item in items {
-                push(&mut out, item);
-            }
-        }
-        DiffLocationsMode::Prefer => {
-            for item in items {
-                let mapped = map(&item).unwrap_or(item);
-                push(&mut out, mapped);
-            }
-        }
-        DiffLocationsMode::Both => {
-            for item in &items {
-                if let Some(mapped) = map(item) {
-                    push(&mut out, mapped);
-                }
-            }
-            for item in items {
-                push(&mut out, item);
-            }
+    let mut out: Vec<T> = Vec::with_capacity(picked.len());
+    for item in picked {
+        if !out.contains(&item) {
+            out.push(item);
         }
     }
     out

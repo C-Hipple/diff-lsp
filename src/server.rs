@@ -611,7 +611,13 @@ impl DiffLsp {
         }
         let diff = self.get_diff(&params.text_document.uri).await?;
         self.old_side
-            .query(diff, params, self.diff_locations_mode())
+            .query(
+                diff,
+                params,
+                self.diff_locations_mode(),
+                |file_type| self.backend_config(file_type),
+                self.editor_support(),
+            )
             .await
     }
 
@@ -833,15 +839,13 @@ impl LanguageServer for DiffLsp {
         let configs =
             BackendConfigs::from_initialization_options(params.initialization_options.as_ref());
         if let Ok(mut c) = self.backend_configs.write() {
-            *c = configs.clone();
+            *c = configs;
         }
         let editor_support = EditorSupport::from_capabilities(&params.capabilities);
         info!("Editor support: {:?}", editor_support);
         if let Ok(mut s) = self.editor_support.write() {
             *s = editor_support.clone();
         }
-        self.old_side
-            .configure(configs.clone(), editor_support.clone());
         self.old_side
             .set_mode(RemovedLinesMode::from_initialization_options(
                 params.initialization_options.as_ref(),

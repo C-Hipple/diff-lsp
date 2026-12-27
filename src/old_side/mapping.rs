@@ -5,8 +5,10 @@ use std::collections::{BTreeMap, HashMap};
 use itertools::Itertools;
 use tower_lsp::lsp_types::{Location, Position, Range, Url};
 
-use crate::parsers::utils::{InputLineNumber, LineType, ParsedDiff};
-use crate::reverse_map::{input_line_to_lsp_line, relative_path_from_uri, DiffLocationsMode};
+use crate::parsers::utils::{delta_marker_width, InputLineNumber, LineType, ParsedDiff};
+use crate::reverse_map::{
+    combine, input_line_to_lsp_line, relative_path_from_uri, DiffLocationsMode,
+};
 use crate::{uri_from_relative_filename, SupportedFileType};
 
 /// What a file of the diff was before it.
@@ -32,6 +34,7 @@ pub struct OldFile {
 #[derive(Debug)]
 struct VisibleLine {
     input: InputLineNumber,
+    marker_width: u32,
     removed: bool,
 }
 
@@ -47,8 +50,13 @@ struct OldText {
 }
 
 impl OldText {
-    fn line(&self, number: u32) -> Option<&str> {
-        self.text.lines().nth(number.checked_sub(1)? as usize)
+    /// Where an old position is in the diff buffer, if its line is shown.
+    fn diff_position(&self, pos: Position) -> Option<Position> {
+        let line = self.visible.get(&pos.line.checked_add(1)?)?;
+        Some(Position {
+            line: input_line_to_lsp_line(line.input),
+            character: pos.character.saturating_add(line.marker_width),
+        })
     }
 
     /// The line number in the new version, or `None` for a removed line.
@@ -60,8 +68,8 @@ impl OldText {
             .visible
             .range(..old_line)
             .filter(|(_, l)| l.removed)
-            .count();
-        let mut line = old_line.checked_sub(u32::try_from(removed_before).ok()?)?;
+            .count() as u32;
+        let mut line = old_line - removed_before;
         for added in &self.added {
             if *added > line {
                 break;
@@ -76,7 +84,6 @@ impl OldText {
 #[derive(Debug)]
 pub struct OldDiff {
     root: String,
-    marker_width: u32,
     files: Vec<OldFile>,
     texts: HashMap<String, OldText>, // by old path
 }
@@ -99,6 +106,7 @@ impl OldDiff {
                 } else if let Some(old) = diff.old_lines.get(input) {
                     visible.entry(old.0).or_insert(VisibleLine {
                         input: *input,
+                        marker_width: delta_marker_width(&line.line).unwrap_or(diff.marker_width),
                         removed: line.line_type == LineType::Removed,
                     });
                 }
@@ -116,7 +124,6 @@ impl OldDiff {
         }
         OldDiff {
             root: root.to_string(),
-            marker_width: diff.marker_width,
             files,
             texts,
         }
@@ -159,8 +166,8 @@ impl OldDiff {
     ///
     /// Those in a file it has the old text of become a location in the diff
     /// buffer, if the line is shown there, and one in the file on disk, if
-    /// that has the same line; `mode` picks between them as it does for other
-    /// results.  Those with neither are dropped, the rest passed through.
+    /// that has the same line; `mode` picks between them.  Those with neither
+    /// are dropped, the rest passed through.
     /// `read` returns the text of a file on disk.
     pub fn map_locations(
         &self,
@@ -171,50 +178,32 @@ impl OldDiff {
         read: impl Fn(&Url) -> Option<String>,
     ) -> Vec<Location> {
         let mut disk = HashMap::new();
-        let mut in_diff = vec![];
-        let mut in_source = vec![];
+        let mut mapped = vec![];
         for loc in locations {
             let path = relative_path_from_uri(&self.root, &loc.uri).filter(|path| {
                 SupportedFileType::from_filename(path.to_string()) == Some(file_type)
             });
             let Some(old) = path.as_ref().and_then(|p| self.texts.get(p)) else {
-                in_source.push(loc);
+                mapped.push((None, Some(loc)));
                 continue;
             };
-            let diff_range = map_range(loc.range, |pos| self.diff_position(old, pos));
-            if let Some(range) = diff_range.filter(|_| mode != DiffLocationsMode::Off) {
-                in_diff.push(Location {
+            let in_diff =
+                map_range(loc.range, |pos| old.diff_position(pos)).map(|range| Location {
                     uri: diff_uri.clone(),
                     range,
                 });
-                if mode == DiffLocationsMode::Prefer {
-                    continue;
-                }
-            }
-            let Some(uri) = uri_from_relative_filename(self.root.clone(), &old.new_path) else {
-                continue;
-            };
-            let lines = disk.entry(&old.new_path).or_insert_with(|| {
-                let text = read(&uri).unwrap_or_default();
-                text.lines().map(str::to_string).collect::<Vec<_>>()
-            });
-            if let Some(range) = map_range(loc.range, |pos| disk_position(old, lines, pos)) {
-                in_source.push(Location { uri, range });
-            }
+            let in_source =
+                uri_from_relative_filename(self.root.clone(), &old.new_path).and_then(|uri| {
+                    let lines = disk.entry(&old.new_path).or_insert_with(|| {
+                        let text = read(&uri).unwrap_or_default();
+                        text.lines().map(str::to_string).collect::<Vec<_>>()
+                    });
+                    let range = map_range(loc.range, |pos| disk_position(old, lines, pos))?;
+                    Some(Location { uri, range })
+                });
+            mapped.push((in_diff, in_source));
         }
-        in_diff
-            .into_iter()
-            .chain(in_source)
-            .unique_by(key)
-            .collect()
-    }
-
-    fn diff_position(&self, old: &OldText, pos: Position) -> Option<Position> {
-        let line = old.visible.get(&pos.line.checked_add(1)?)?;
-        Some(Position {
-            line: input_line_to_lsp_line(line.input),
-            character: pos.character.saturating_add(self.marker_width),
-        })
+        combine(mapped, mode)
     }
 }
 
@@ -223,7 +212,8 @@ impl OldDiff {
 fn disk_position(old: &OldText, disk: &[String], pos: Position) -> Option<Position> {
     let old_line = pos.line.checked_add(1)?;
     let line = old.new_line(old_line)?.checked_sub(1)?;
-    let same = disk.get(line as usize)?.trim_end() == old.line(old_line)?.trim_end();
+    let old_text = old.text.lines().nth(pos.line as usize)?;
+    let same = disk.get(line as usize)?.trim_end() == old_text.trim_end();
     same.then_some(Position {
         line,
         character: pos.character,
@@ -235,15 +225,4 @@ fn map_range(range: Range, map: impl Fn(Position) -> Option<Position>) -> Option
     let start = map(range.start)?;
     let end = map(range.end).filter(|end| *end >= start).unwrap_or(start);
     Some(Range { start, end })
-}
-
-fn key(loc: &Location) -> (Url, u32, u32, u32, u32) {
-    let Range { start, end } = loc.range;
-    (
-        loc.uri.clone(),
-        start.line,
-        start.character,
-        end.line,
-        end.character,
-    )
 }

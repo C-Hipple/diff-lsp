@@ -38,7 +38,7 @@ fn source_text(root: &str, filename: &str) -> Option<String> {
     read_source(&uri_from_relative_filename(root.to_string(), filename)?)
 }
 
-fn source_line<'a>(lines: &[&'a str], number: SourceLineNumber) -> Option<&'a str> {
+pub(crate) fn source_line<'a>(lines: &[&'a str], number: SourceLineNumber) -> Option<&'a str> {
     lines.get((number.0 as usize).checked_sub(1)?).copied()
 }
 

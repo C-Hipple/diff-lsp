@@ -10,7 +10,7 @@ use log::{debug, info};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-use crate::checkout::{same_text, without_marker};
+use crate::checkout::{same_text, source_line, without_marker};
 use crate::old_side::mapping::{OldDiff, OldFile, OldVersion};
 use crate::parsers::utils::{delta_marker_width, DiffHeader, LineType, ParsedDiff};
 use crate::SupportedFileType;
@@ -111,10 +111,11 @@ async fn read_files(
     Ok(files)
 }
 
-/// New path -> old path of the files renamed between two commits.
-/// code-review-server's buffers only name the new path.
+/// New path -> old path of the files renamed between two commits, or, if they
+/// are the same one, in uncommitted changes (staged ones, as git doesn't look
+/// at untracked files).  code-review-server's buffers only name the new path.
 async fn renames(root: &str, base: &str, head: &str) -> HashMap<String, String> {
-    let args = [
+    let mut args = vec![
         "diff",
         "--name-status",
         "-z",
@@ -122,8 +123,10 @@ async fn renames(root: &str, base: &str, head: &str) -> HashMap<String, String> 
         "--diff-filter=R",
         "--relative",
         base,
-        head,
     ];
+    if head != base {
+        args.push(head);
+    }
     let Ok(out) = git(root, &args, "").await else {
         return HashMap::new();
     };
@@ -149,13 +152,10 @@ fn text_matches(diff: &ParsedDiff, filename: &str, text: &str) -> bool {
         // An empty line has lost its marker, or is a separator (see
         // `CodeReviewDiff::parse`).
         shown.line.is_empty()
-            || (old.0 as usize)
-                .checked_sub(1)
-                .and_then(|i| lines.get(i))
-                .is_some_and(|line| {
-                    let width = delta_marker_width(&shown.line).unwrap_or(diff.marker_width);
-                    same_text(line, without_marker(&shown.line, width))
-                })
+            || source_line(&lines, *old).is_some_and(|line| {
+                let width = delta_marker_width(&shown.line).unwrap_or(diff.marker_width);
+                same_text(line, without_marker(&shown.line, width))
+            })
     })
 }
 
@@ -274,10 +274,15 @@ pub async fn load_old_diff(root: &str, diff: &ParsedDiff) -> Option<OldDiff> {
             Some(base) => git_oid(root, &["merge-base", base, head]).await,
             None => Some(head.clone()),
         };
-        let Some(commit) = commit.filter(|c| !tried.contains(c)) else {
+        // The renames depend on the head too.
+        let Some(candidate) = commit
+            .map(|commit| (commit, head.clone()))
+            .filter(|c| !tried.contains(c))
+        else {
             continue;
         };
-        tried.push(commit.clone());
+        let commit = candidate.0.clone();
+        tried.push(candidate);
         let files = match load(root, diff, &filenames, &commit, head).await {
             Ok(files) => files,
             Err(e) => {
