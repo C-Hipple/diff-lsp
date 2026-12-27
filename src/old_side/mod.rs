@@ -10,7 +10,7 @@
 mod git;
 mod mapping;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -110,6 +110,13 @@ impl RunningBackend {
         {
             Ok(()) => self.synced = Some(old),
             Err(e) => warn!("Old-side {}: {}", self.client.lsp_command, e),
+        }
+    }
+
+    async fn close_all(&mut self, file_type: SupportedFileType) {
+        self.synced = None;
+        if let Err(e) = self.client.sync_texts(file_type, &BTreeMap::new()).await {
+            warn!("Old-side {}: {}", self.client.lsp_command, e);
         }
     }
 }
@@ -254,9 +261,24 @@ impl OldSide {
         })
     }
 
-    /// Drops what was loaded for a diff buffer that was closed.
-    pub async fn forget(&self, uri: &Url) {
-        self.diffs.lock().await.remove(uri);
+    /// Drops what was loaded for a diff buffer that was closed, and closes its
+    /// files in the backends that have them open.
+    pub async fn close(&self, uri: &Url) {
+        let loaded = self.diffs.lock().await.remove(uri);
+        let Some(old) = loaded.and_then(|loaded| loaded.old) else {
+            return;
+        };
+        let slots: Vec<(SupportedFileType, Slot)> = {
+            let slots = self.slots.lock().unwrap();
+            slots.iter().map(|(ft, slot)| (*ft, slot.clone())).collect()
+        };
+        for (file_type, slot) in slots {
+            if let BackendState::Running(backend) = &mut *slot.write().await {
+                if backend.is_ready(&old) {
+                    backend.close_all(file_type).await;
+                }
+            }
+        }
     }
 
     async fn old_diff(&self, uri: &Url, diff: Arc<ParsedDiff>) -> Option<Arc<OldDiff>> {

@@ -240,21 +240,54 @@ impl ParsedDiff {
     }
 }
 
+/// The kinds of diff buffer that can't be told from their text alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffType {
+    /// Both the old (code-review) and new (my-code-review / code-review-server) formats.
+    CodeReview,
+    MagitStatus,
+}
+
+impl DiffType {
+    /// The type named by a `Type:` header, a document's `languageId` or
+    /// `initializationOptions.diffType`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        if name.starts_with("code-review") || name.starts_with("my-code-review") {
+            Some(DiffType::CodeReview)
+        } else if name.starts_with("magit-status") {
+            Some(DiffType::MagitStatus)
+        } else {
+            None
+        }
+    }
+}
+
+impl ParsedDiff {
+    /// Parses a diff buffer of the type its `Type:` header names, or of type
+    /// `fallback` if it has no such header.  Anything else is read as plain
+    /// `git diff` output.
+    pub fn parse_as(source: &str, fallback: Option<DiffType>) -> Option<ParsedDiff> {
+        let diff_type = match buffer_type(source) {
+            Some(name) => DiffType::from_name(name),
+            None => fallback,
+        };
+        match diff_type {
+            Some(DiffType::CodeReview) => CodeReviewDiff::parse(source),
+            Some(DiffType::MagitStatus) => MagitDiff::parse(source),
+            None => {
+                let diff = GitDiff::parse(source);
+                if diff.is_none() {
+                    info!("Warning! Unable to determine buffer type to parse!");
+                }
+                diff
+            }
+        }
+    }
+}
+
 impl Parsable for ParsedDiff {
     fn parse(source: &str) -> Option<ParsedDiff> {
-        let buffer_type = buffer_type(source).unwrap_or_default();
-        if buffer_type.starts_with("code-review") || buffer_type.starts_with("my-code-review") {
-            // Supports both old (code-review) and new (my-code-review / code-review-server) formats
-            CodeReviewDiff::parse(source)
-        } else if buffer_type.starts_with("magit-status") {
-            MagitDiff::parse(source)
-        } else {
-            let diff = GitDiff::parse(source);
-            if diff.is_none() {
-                info!("Warning! Unable to determine buffer type to parse!");
-            }
-            diff
-        }
+        ParsedDiff::parse_as(source, None)
     }
 }
 
@@ -262,7 +295,7 @@ impl Parsable for ParsedDiff {
 /// buffer.  The block runs from the first `Key: value` line, which a title may
 /// precede, to a blank line or the first file; a `Type:` further down is
 /// content.
-pub(crate) fn buffer_type(source: &str) -> Option<&str> {
+fn buffer_type(source: &str) -> Option<&str> {
     source
         .lines()
         .take_while(|line| !is_file_header(line) && !line.starts_with("@@"))

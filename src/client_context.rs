@@ -22,13 +22,11 @@ use tower_lsp::lsp_types::{
     TextDocumentSyncOptions, Url,
 };
 
-use crate::parsers::code_review::CodeReviewDiff;
-use crate::parsers::magit::MagitDiff;
-use crate::parsers::utils::{buffer_type, InputLineNumber, Parsable, ParsedDiff};
+use crate::parsers::utils::{DiffType, InputLineNumber, ParsedDiff};
 use crate::project_root::ProjectRoot;
 
-/// Reads a string-valued `initializationOptions` key.  A value `parse` doesn't
-/// know is logged and treated as missing.
+/// Reads a string-valued `initializationOptions` key, ignoring its case.  A
+/// value `parse` doesn't know is logged and treated as missing.
 fn string_option<T>(
     options: Option<&Value>,
     key: &str,
@@ -80,32 +78,6 @@ impl PositionsMode {
     }
 }
 
-/// The kind of diff buffer, for text without a `Type:` header.  Named like the
-/// header's values, in a document's `languageId` or
-/// `initializationOptions.diffType`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DiffType {
-    CodeReview,
-    MagitStatus,
-}
-
-impl DiffType {
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "code-review" | "my-code-review" => Some(DiffType::CodeReview),
-            "magit-status" => Some(DiffType::MagitStatus),
-            _ => None,
-        }
-    }
-
-    fn parse(self, source: &str) -> Option<ParsedDiff> {
-        match self {
-            DiffType::CodeReview => CodeReviewDiff::parse(source),
-            DiffType::MagitStatus => MagitDiff::parse(source),
-        }
-    }
-}
-
 /// Settings fixed by `initialize`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ClientContext {
@@ -134,14 +106,8 @@ impl ClientContext {
     /// The text's own `Type:` header wins over `language_id`, and that over
     /// the `diffType` option.
     pub fn parse(&self, source: &str, language_id: Option<&str>) -> Option<ParsedDiff> {
-        let diff_type = language_id
-            .and_then(DiffType::from_name)
-            .or(self.diff_type)
-            .filter(|_| buffer_type(source).is_none());
-        let diff = match diff_type {
-            Some(diff_type) => diff_type.parse(source),
-            None => ParsedDiff::parse(source),
-        }?;
+        let fallback = language_id.and_then(DiffType::from_name).or(self.diff_type);
+        let diff = ParsedDiff::parse_as(source, fallback)?;
         Some(self.positions.apply(diff))
     }
 
@@ -259,8 +225,8 @@ impl ClientDocuments {
     }
 
     /// Applies a full-text change.  Returns false if there's nothing to apply:
-    /// the document isn't open, a newer version has already been seen (handlers
-    /// run concurrently), or the change is a partial one.
+    /// the document isn't open, or a newer version has already been seen
+    /// (handlers run concurrently).
     pub fn change(&self, params: DidChangeTextDocumentParams) -> bool {
         let mut documents = self.lock();
         let Some(document) = documents.get_mut(&params.text_document.uri) else {
@@ -268,10 +234,6 @@ impl ClientDocuments {
             return false;
         };
         if params.text_document.version < document.version {
-            return false;
-        }
-        if params.content_changes.iter().any(|c| c.range.is_some()) {
-            warn!("Ignoring a partial change; only full-text sync is supported");
             return false;
         }
         let Some(change) = params.content_changes.into_iter().next_back() else {
