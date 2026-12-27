@@ -554,15 +554,6 @@ impl ClientForBackendServer {
         self.shared.write_value(&message(method, params)?).await
     }
 
-    async fn notify_document_event(&self, event: &DocumentEvent) -> Result<()> {
-        match event {
-            DocumentEvent::Open(p) => self.notify("textDocument/didOpen", p).await,
-            DocumentEvent::Change(p) => self.notify("textDocument/didChange", p).await,
-            DocumentEvent::Save(p) => self.notify("textDocument/didSave", p).await,
-            DocumentEvent::Close(p) => self.notify("textDocument/didClose", p).await,
-        }
-    }
-
     /// Opens, updates and closes source files in the backend so that it has
     /// exactly the `wanted` ones open, with their current text on disk.
     ///
@@ -596,7 +587,12 @@ impl ClientForBackendServer {
 
     async fn notify_document_events(&self, events: Vec<DocumentEvent>) -> Result<()> {
         for event in &events {
-            self.notify_document_event(event).await?;
+            match event {
+                DocumentEvent::Open(p) => self.notify("textDocument/didOpen", p).await?,
+                DocumentEvent::Change(p) => self.notify("textDocument/didChange", p).await?,
+                DocumentEvent::Save(p) => self.notify("textDocument/didSave", p).await?,
+                DocumentEvent::Close(p) => self.notify("textDocument/didClose", p).await?,
+            }
         }
         Ok(())
     }

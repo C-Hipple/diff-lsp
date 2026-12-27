@@ -10,7 +10,7 @@
 mod git;
 mod mapping;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -82,8 +82,8 @@ struct RunningBackend {
     crashes: u32,
     /// Whether it has given a non-empty result.
     warm: std::sync::atomic::AtomicBool,
-    /// The diff whose files are open in it.
-    synced: Option<Arc<OldDiff>>,
+    /// The diff whose files are open in it, and its buffer.
+    synced: Option<(Url, Arc<OldDiff>)>,
 }
 
 impl RunningBackend {
@@ -98,18 +98,36 @@ impl RunningBackend {
 
     /// Whether it's running with the files of `old` open.
     fn is_ready(&self, old: &Arc<OldDiff>) -> bool {
-        !self.client.has_exited() && self.synced.as_ref().is_some_and(|s| Arc::ptr_eq(s, old))
+        !self.client.has_exited()
+            && self
+                .synced
+                .as_ref()
+                .is_some_and(|(_, synced)| Arc::ptr_eq(synced, old))
     }
 
-    /// Makes the open documents those of `old`.
-    async fn sync(&mut self, file_type: SupportedFileType, old: Arc<OldDiff>) {
+    /// Whether the files of some version of the diff buffer `uri` are open.
+    fn has_open(&self, uri: &Url) -> bool {
+        self.synced
+            .as_ref()
+            .is_some_and(|(synced, _)| synced == uri)
+    }
+
+    /// Makes the open documents those of `old`, the diff in the buffer `uri`.
+    async fn sync(&mut self, file_type: SupportedFileType, uri: &Url, old: Arc<OldDiff>) {
         match self
             .client
             .sync_texts(file_type, &old.overlays(file_type))
             .await
         {
-            Ok(()) => self.synced = Some(old),
+            Ok(()) => self.synced = Some((uri.clone(), old)),
             Err(e) => warn!("Old-side {}: {}", self.client.lsp_command, e),
+        }
+    }
+
+    async fn close_all(&mut self, file_type: SupportedFileType) {
+        self.synced = None;
+        if let Err(e) = self.client.sync_texts(file_type, &BTreeMap::new()).await {
+            warn!("Old-side {}: {}", self.client.lsp_command, e);
         }
     }
 }
@@ -235,7 +253,7 @@ impl OldSide {
             let old = this.old_diff(&diff_uri, diff).await?;
             let uri = old.old_uri(&filename)?;
             let backend = this
-                .synced_backend(file_type, &old, &config, &editor)
+                .synced_backend(file_type, &diff_uri, &old, &config, &editor)
                 .await?;
             Some((old, uri, backend))
         })
@@ -254,9 +272,28 @@ impl OldSide {
         })
     }
 
-    /// Drops what was loaded for a diff buffer that was closed.
-    pub async fn forget(&self, uri: &Url) {
+    /// Drops what was loaded for a diff buffer that was closed, and closes its
+    /// files in the backends that have them open.
+    pub async fn close(&self, uri: &Url) {
         self.diffs.lock().await.remove(uri);
+        let slots = self.slots.lock().unwrap().clone();
+        let mut tasks = tokio::task::JoinSet::new();
+        for (file_type, slot) in slots {
+            let uri = uri.clone();
+            tasks.spawn(async move {
+                // Waiting for the write lock holds up requests on other diffs.
+                match &*slot.read().await {
+                    BackendState::Running(backend) if backend.has_open(&uri) => {}
+                    _ => return,
+                }
+                if let BackendState::Running(backend) = &mut *slot.write().await {
+                    if backend.has_open(&uri) {
+                        backend.close_all(file_type).await;
+                    }
+                }
+            });
+        }
+        while tasks.join_next().await.is_some() {}
     }
 
     async fn old_diff(&self, uri: &Url, diff: Arc<ParsedDiff>) -> Option<Arc<OldDiff>> {
@@ -288,6 +325,7 @@ impl OldSide {
     async fn synced_backend(
         &self,
         file_type: SupportedFileType,
+        uri: &Url,
         old: &Arc<OldDiff>,
         config: &BackendConfig,
         editor: &EditorSupport,
@@ -324,7 +362,7 @@ impl OldSide {
             return None;
         };
         if !backend.is_ready(old) {
-            backend.sync(file_type, old.clone()).await;
+            backend.sync(file_type, uri, old.clone()).await;
         }
         let state = OwnedRwLockWriteGuard::downgrade(state);
         OwnedRwLockReadGuard::try_map(state, |state| match state {

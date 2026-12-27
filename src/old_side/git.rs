@@ -30,11 +30,9 @@ async fn git(root: &str, args: &[&str], input: &str) -> Result<Vec<u8>> {
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()?;
-    let stdin = child.stdin.take();
+    let mut stdin = child.stdin.take().expect("stdin is piped");
     let write = async move {
-        if let Some(mut stdin) = stdin {
-            let _ = stdin.write_all(input.as_bytes()).await;
-        }
+        let _ = stdin.write_all(input.as_bytes()).await;
     };
     let (_, output) = tokio::join!(write, child.wait_with_output());
     let output = output?;

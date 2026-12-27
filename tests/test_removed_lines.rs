@@ -806,3 +806,194 @@ async fn removed_lines_work_with_lsp_positions() {
         json!({"line": 12, "character": 5})
     );
 }
+
+#[tokio::test]
+async fn closing_a_diff_closes_its_old_files() {
+    let repo = Repo::new("close");
+    let review = repo.review("main ... feature");
+    let buffer = repo.dir.join("review");
+    fs::write(&buffer, &review).unwrap();
+    let uri = Url::from_file_path(&buffer).unwrap();
+    let line = line_of(
+        &ParsedDiff::parse(&review).unwrap(),
+        "- pub fn gone(x: u32) -> u32 {",
+    );
+    let (service, _socket) = LspService::new(|client| {
+        DiffLsp::new(client, Default::default(), repo.root().to_string())
+            .with_command_override("diff-lsp-test-no-such-lsp".to_string(), None)
+    });
+    let server = service.inner();
+    let hover = json!({"contents": "old"});
+    let (backend, log) = fake_backend(vec![("textDocument/hover", hover); 2]);
+    server
+        .old_side
+        .set_backend(SupportedFileType::Rust, backend)
+        .await;
+    server.old_side.set_mode(RemovedLinesMode::Base);
+    let count = |method: &str| {
+        let log = log.lock().unwrap();
+        log.iter().filter(|m| m["method"] == method).count()
+    };
+
+    for round in 1..=2 {
+        server
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem::new(uri.clone(), "diff".into(), 1, String::new()),
+            })
+            .await;
+        let params = HoverParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier::new(uri.clone()),
+                position: Position::new(line, 10),
+            },
+            work_done_progress_params: Default::default(),
+        };
+        assert!(server.hover(params).await.unwrap().is_some());
+        assert_eq!(count("textDocument/didOpen"), 4 * round);
+        server
+            .did_close(DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier::new(uri.clone()),
+            })
+            .await;
+        for _ in 0..200 {
+            if count("textDocument/didClose") == 4 * round {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(count("textDocument/didClose"), 4 * round);
+    }
+}
+
+/// More requests than tower-lsp handles at once by default wait for a backend
+/// that never finishes starting; another request is still answered.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_starting_backend_does_not_hold_up_other_requests() {
+    let repo = Repo::new("stuck");
+    let review = repo.review("main ... feature");
+    let line = |text: &str| review.lines().position(|l| l == text).unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_diff-lsp"))
+        .env("HOME", repo.root())
+        .env("TMPDIR", repo.root())
+        .env_remove("DIFF_LSP_INIT_FILE")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut write = child.stdin.take().unwrap();
+    let mut read = BufReader::new(child.stdout.take().unwrap());
+    let mut send = async |mut message: Value| {
+        message["jsonrpc"] = json!("2.0");
+        let body = message.to_string();
+        let framed = format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
+        write.write_all(framed.as_bytes()).await.unwrap();
+    };
+    let mut reply = async |id: u64| loop {
+        let body = read_message(&mut read).await.unwrap().unwrap();
+        let msg: Value = serde_json::from_str(&body).unwrap();
+        if msg["id"] == id && msg.get("method").is_none() {
+            return msg["result"].clone();
+        }
+    };
+
+    send(json!({"id": 1, "method": "initialize", "params": {
+        "capabilities": {},
+        "rootUri": Url::from_file_path(repo.root()).unwrap(),
+        "initializationOptions": {
+            "positions": "lsp",
+            "removedLines": "base",
+            "fetchOnStartup": false,
+            "backends": {"rust": {"command": "sh", "args": ["-c", "cat > /dev/null"]}},
+        },
+    }}))
+    .await;
+    reply(1).await;
+    send(json!({"method": "initialized", "params": {}})).await;
+    let document = json!({"uri": "untitled:Review-1"});
+    let mut opened = document.clone();
+    opened["languageId"] = json!("diff");
+    opened["version"] = json!(1);
+    opened["text"] = json!(review);
+    send(json!({"method": "textDocument/didOpen", "params": {"textDocument": opened}})).await;
+    for id in 2..10 {
+        send(json!({"id": id, "method": "textDocument/hover", "params": {
+            "textDocument": document,
+            "position": {"line": line("- pub fn gone(x: u32) -> u32 {"), "character": 10},
+        }}))
+        .await;
+    }
+    send(
+        json!({"id": 10, "method": "textDocument/foldingRange", "params": {
+            "textDocument": document,
+        }}),
+    )
+    .await;
+    let folds = tokio::time::timeout(std::time::Duration::from_secs(10), reply(10)).await;
+    assert!(folds.expect("folding is stuck").is_array());
+}
+
+/// Each language's backend may have the files of another version of the diff.
+#[tokio::test]
+async fn closing_a_refreshed_diff_closes_its_files_in_every_backend() {
+    let repo = Repo::new("close-refreshed");
+    fs::write(repo.dir.join("a.go"), "package a\n").unwrap();
+    git(&repo.dir, &["add", "."]);
+    git(&repo.dir, &["commit", "-q", "-m", "go"]);
+    let buffer = repo.dir.join("review");
+    let hunk = |file: &str, line: &str| {
+        format!(
+            "diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -1,1 +0,0 @@\n-{line}\n"
+        )
+    };
+    let text = hunk("src/lib.rs", "mod helper;") + &hunk("a.go", "package a");
+    fs::write(&buffer, &text).unwrap();
+    let uri = Url::from_file_path(&buffer).unwrap();
+    // Without the socket: messages to a client that reads none would block.
+    let (service, _) = LspService::new(|client| {
+        DiffLsp::new(client, Default::default(), repo.root().to_string())
+            .with_command_override("diff-lsp-test-no-such-lsp".to_string(), None)
+    });
+    let server = service.inner();
+    server.old_side.set_mode(RemovedLinesMode::Base);
+    let mut logs = vec![];
+    for (file_type, line) in [(SupportedFileType::Rust, 5), (SupportedFileType::Go, 10)] {
+        let answer = json!({"contents": "old"});
+        let (backend, log) = fake_backend(vec![("textDocument/hover", answer)]);
+        server.old_side.set_backend(file_type, backend).await;
+        logs.push(log);
+        // Parsed anew each time.
+        server
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem::new(uri.clone(), "diff".into(), 1, String::new()),
+            })
+            .await;
+        let params = HoverParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier::new(uri.clone()),
+                position: Position::new(line, 3),
+            },
+            work_done_progress_params: Default::default(),
+        };
+        assert!(server.hover(params).await.unwrap().is_some());
+    }
+    server
+        .did_close(DidCloseTextDocumentParams {
+            text_document: TextDocumentIdentifier::new(uri.clone()),
+        })
+        .await;
+    for log in logs {
+        let closed = || {
+            let log = log.lock().unwrap();
+            log.iter().any(|m| m["method"] == "textDocument/didClose")
+        };
+        for _ in 0..200 {
+            if closed() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(closed());
+    }
+}

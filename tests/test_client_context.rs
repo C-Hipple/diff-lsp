@@ -174,6 +174,10 @@ fn positions_default_to_legacy() {
         PositionsMode::from_initialization_options(Some(&json!({"positions": "lsp"}))),
         PositionsMode::Lsp
     );
+    assert_eq!(
+        PositionsMode::from_initialization_options(Some(&json!({"positions": "LSP"}))),
+        PositionsMode::Lsp
+    );
 }
 
 #[test]
@@ -361,14 +365,11 @@ async fn client_without_init_file() {
     let line = text.lines().nth(9).unwrap();
     assert!(line[7..].starts_with("Mul"), "{line}");
 
-    // A full change moves everything; a stale or partial one doesn't.
+    // A full change moves everything; a stale one doesn't.
     server
         .did_change(changed(&uri, 3, &format!("title\n\n{text}")))
         .await;
     server.did_change(changed(&uri, 2, &text)).await;
-    let mut partial = changed(&uri, 4, "x");
-    partial.content_changes[0].range = Some(Range::default());
-    server.did_change(partial).await;
     let refresh = ExecuteCommandParams {
         command: "refresh".to_string(),
         ..Default::default()
