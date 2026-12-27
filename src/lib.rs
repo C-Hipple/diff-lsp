@@ -4,14 +4,26 @@ use url::Url;
 
 use strum_macros::EnumIter;
 
+pub mod backend_config;
+pub mod backend_events;
+pub mod call_hierarchy;
+pub mod checkout;
 pub mod client;
 pub mod client_context;
 pub mod diagnostics;
+pub mod documents;
+pub mod folding;
+pub mod hover;
+pub mod lifecycle;
+pub mod line_index;
+pub mod old_side;
 pub mod parsers;
+pub mod project_root;
 pub mod reverse_map;
 pub mod server;
 pub mod symbols;
 pub mod utils;
+pub mod workspace_symbols;
 
 #[derive(Debug, Hash, PartialEq, std::cmp::Eq, Copy, Clone, EnumIter)]
 pub enum SupportedFileType {
@@ -49,6 +61,24 @@ impl SupportedFileType {
             .rsplit_once('.')
             .map(|(_name, extension)| extension.to_string())
             .and_then(SupportedFileType::from_extension)
+    }
+}
+
+/// The LSP `languageId` of a source file.
+pub fn language_id(file_type: SupportedFileType, path: &str) -> &'static str {
+    match file_type {
+        SupportedFileType::Rust => "rust",
+        SupportedFileType::Go => "go",
+        SupportedFileType::Python => "python",
+        SupportedFileType::TypeScript if path.ends_with(".tsx") => "typescriptreact",
+        SupportedFileType::TypeScript => "typescript",
+        SupportedFileType::JavaScript if path.ends_with(".jsx") => "javascriptreact",
+        SupportedFileType::JavaScript => "javascript",
+        SupportedFileType::C => "c",
+        SupportedFileType::Cpp => "cpp",
+        SupportedFileType::Java => "java",
+        SupportedFileType::Ruby => "ruby",
+        SupportedFileType::Haskell => "haskell",
     }
 }
 

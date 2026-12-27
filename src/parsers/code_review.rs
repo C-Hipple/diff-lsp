@@ -15,7 +15,9 @@ pub struct CodeReviewDiff {
     pub headers: HashMap<DiffHeader, String>,
     pub filenames: Vec<String>, // relative path, i.e. /src/client.rs
     lines_map: HashMap<InputLineNumber, (String, DiffLine)>,
+    old_lines: HashMap<InputLineNumber, SourceLineNumber>,
     total_lines: usize,
+    sections: Vec<DiffSection>,
 }
 
 /// Code-review buffers interleave review comments with the diff lines.
@@ -46,9 +48,11 @@ impl Parsable for CodeReviewDiff {
             headers: cr_diff.headers,
             filenames: cr_diff.filenames,
             lines_map: cr_diff.lines_map,
+            old_lines: cr_diff.old_lines,
             parsed_at: Utc::now(),
             total_lines: cr_diff.total_lines,
             marker_width,
+            sections: cr_diff.sections,
         })
     }
 }
@@ -60,7 +64,9 @@ impl CodeReviewDiff {
             headers: walked.headers,
             filenames: walked.filenames,
             lines_map: walked.lines_map,
+            old_lines: walked.old_lines,
             total_lines: walked.total_lines,
+            sections: walked.sections,
         }
     }
 }

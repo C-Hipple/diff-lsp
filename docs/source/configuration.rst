@@ -20,6 +20,8 @@ Backend LSPs
 
 If a backend binary is missing or fails to initialize, ``diff-lsp`` keeps running without it and sends a ``window/showMessage`` warning such as ``pylsp not found; Python features disabled``. That backend isn't retried for the rest of the session.
 
+A running backend that crashes is restarted the next time it's needed, with a warning, and disabled after 3 restarts.
+
 Tempfile Format
 ~~~~~~~~~~~~~~~
 
@@ -29,6 +31,8 @@ The initialization tempfile supports the following fields:
 * ``Worktree: <subfolder>``: (Optional) A subfolder within the root to use as the working directory for backend LSP clients.
 * ``modified <file>``, ``new file <file>``, ``deleted <file>``: Used to detect which languages should be activated based on file extensions.
 * ``diff --git ...``: Standard git diff headers are also parsed to detect active languages.
+
+A root that is, or is under, a symlink (such as ``/tmp`` on macOS) is resolved before it's sent to the backends, which only recognise files by their real path. Results come back under the root you gave, so you stay in the path you opened; files outside the project keep the path the backend reports.
 
 Initialization Options
 ----------------------
@@ -51,6 +55,25 @@ Initialization Options
   * ``"lsp"``: 0-based lines of the document text the client sent, as the LSP spec says.
 
 * ``diffType``: ``"code-review"``, ``"my-code-review"`` or ``"magit-status"``; how to read text that has no ``Type:`` header.
+* ``fetchOnStartup``: whether to run ``git fetch origin`` in the background at startup.
+  ``true`` (default) or ``false``. The ``refresh`` and ``fetch`` commands always fetch.
+* ``backends``: configures the backend LSP of each language. The keys are ``rust``, ``go``, ``python``, ``typescript``, ``javascript``, ``c``, ``cpp``, ``java``, ``ruby`` and ``haskell``. Unset options keep their defaults.
+
+  * ``command``: the program to run, a name on ``PATH`` or an absolute path.
+  * ``args``: an array of arguments, replacing the default ones.
+  * ``initializationOptions``: sent to the backend as is when it starts.
+  * ``settings``: the backend's settings as a nested object, including the server's own section name.
+  * ``enabled``: ``false`` never starts a backend for the language.
+
+.. code-block:: json
+
+   {
+     "backends": {
+       "python": {"command": "pyright-langserver", "args": ["--stdio"]},
+       "go": {"settings": {"gopls": {"staticcheck": true}}},
+       "ruby": {"enabled": false}
+     }
+   }
 
 Standard LSP clients
 --------------------
@@ -75,14 +98,14 @@ How it works
 1. When ``diff-lsp`` reads the initialization tempfile, it looks for the ``Worktree:`` field.
 2. If ``Worktree: <subfolder>`` is present, ``diff-lsp`` joins this subfolder with the ``Root`` path.
 3. If the resulting path exists, ``diff-lsp`` uses this path as the current working directory when spawning backend LSP clients.
-4. If the worktree subfolder does not exist, ``diff-lsp`` gracefully falls back to using the ``Root`` path.
+4. If the worktree subfolder does not exist, ``diff-lsp`` falls back to using the ``Root`` path and shows a warning.
 
 This is particularly useful for monorepos or projects where the LSP should be scoped to a specific part of the codebase.
 
 Diff Locations
 --------------
 
-For references, goto-definition and goto-type-definition, backend LSPs return locations in real
+For references, goto-definition, goto-type-definition and goto-implementation, backend LSPs return locations in real
 source files. When such a location falls on a source line that is visible in the diff buffer (an
 added or unmodified line of a hunk for that file), ``diff-lsp`` additionally returns the matching
 location inside the diff buffer, so navigation during a code review can stay in the review.

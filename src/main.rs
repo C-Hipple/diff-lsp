@@ -1,19 +1,22 @@
 use std::fs::{File, OpenOptions};
 use std::io::{prelude::*, LineWriter};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use chrono::Local;
 use expanduser::expanduser;
 use log::{info, LevelFilter, Log, Metadata, Record, SetLoggerError};
-use tower_lsp::{ClientSocket, LspService, Server};
+use tower_lsp::{LspService, Server};
 
+use diff_lsp::checkout::missing_worktree_message;
 use diff_lsp::client_context::Startup;
-use diff_lsp::server::{create_backends_map, read_initialization_params_from_tempfile, DiffLsp};
+use diff_lsp::lifecycle::{shutdown_backends, StopSignal};
+use diff_lsp::server::{read_initialization_params_from_tempfile, BackendsMap, DiffLsp};
 use diff_lsp::utils::{
-    fetch_origin_nonblocking, get_most_recent_file_in_dirs, init_file_scan_dirs, init_file_source,
-    InitFileSource, INIT_FILE_ENV_VAR, INIT_FILE_PREFIX,
+    get_most_recent_file_in_dirs, init_file_scan_dirs, init_file_source, InitFileSource,
+    INIT_FILE_ENV_VAR, INIT_FILE_PREFIX,
 };
+use diff_lsp::SupportedFileType;
 
 const LOG_FILE_PATH: &str = "~/.diff-lsp.log";
 /// Set to e.g. `debug` or `trace` to raise verbosity (default: `info`).
@@ -90,12 +93,76 @@ pub fn initialize_logger() -> Result<(), SetLoggerError> {
     log::set_logger(logger).map(|()| log::set_max_level(level_from_env()))
 }
 
+/// What the init file says about the session.
+struct InitFile {
+    root: String,
+    /// The worktree if there is one, else `root`.
+    backend_root: String,
+    langs: Vec<SupportedFileType>,
+    worktree_warning: Option<String>,
+}
+
+impl InitFile {
+    fn read(path: &PathBuf) -> anyhow::Result<Self> {
+        info!("Looking at tempfile: {:?}", path);
+        let (root, worktree, langs) = read_initialization_params_from_tempfile(path)?;
+        let mut backend_root = root.clone();
+        let mut worktree_warning = None;
+        if let Some(wt) = worktree {
+            // The worktree header is usually an absolute path (the
+            // code-review-server writes one), but expand ~ and resolve
+            // relative values against the root for other clients.
+            let expanded_wt = expanduser(&wt).unwrap_or_else(|_| PathBuf::from(&wt));
+            let wt_path = if expanded_wt.is_absolute() {
+                expanded_wt
+            } else {
+                Path::new(&root).join(&expanded_wt)
+            };
+            if wt_path.is_dir() {
+                info!("Using worktree at {:?}", wt_path);
+                if let Ok(path_str) = wt_path.into_os_string().into_string() {
+                    backend_root = path_str;
+                }
+            } else {
+                info!(
+                    "Worktree {:?} does not exist, falling back to root",
+                    wt_path
+                );
+                worktree_warning =
+                    Some(missing_worktree_message(&wt_path.to_string_lossy(), &root));
+            }
+        }
+        Ok(InitFile {
+            root,
+            backend_root,
+            langs,
+            worktree_warning,
+        })
+    }
+}
+
+/// The newest init file in the temp dir(s), if there is a readable one.
+fn scan_for_init_file() -> Option<InitFile> {
+    let dirs = init_file_scan_dirs();
+    let Some(path) = get_most_recent_file_in_dirs(&dirs, INIT_FILE_PREFIX) else {
+        info!(
+            "No initialization tempfile {}* found in {:?}; using the client's root",
+            INIT_FILE_PREFIX, dirs
+        );
+        return None;
+    };
+    InitFile::read(&path)
+        .inspect_err(|e| info!("Ignoring unreadable {:?}: {}", path, e))
+        .ok()
+}
+
 #[tokio::main]
 async fn main() {
     if let Err(e) = initialize_logger() {
         eprintln!("Failed to initialize logger: {}", e);
         return;
     }
+    let (stdin, stdout) = (tokio::io::stdin(), tokio::io::stdout());
 
     // Init file: `--init <path>` or a bare positional path (both let a client
     // pin the init params it just wrote instead of racing other sessions for
@@ -103,8 +170,8 @@ async fn main() {
     // diff_lsp_* file in the temp dir(s).  Without any of these, the client
     // provides it all over LSP.
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut scanned = false;
-    let tempfile_path = match init_file_source(&args, std::env::var(INIT_FILE_ENV_VAR).ok()) {
+    let (init_file, startup) = match init_file_source(&args, std::env::var(INIT_FILE_ENV_VAR).ok())
+    {
         InitFileSource::Arg(path) | InitFileSource::Env(path) => {
             if !path.is_file() {
                 info!("Initialization tempfile {:?} does not exist", path);
@@ -112,103 +179,47 @@ async fn main() {
                 return;
             }
             info!("Using explicit init file {:?}", path);
-            path
-        }
-        InitFileSource::Scan => {
-            scanned = true;
-            let dirs = init_file_scan_dirs();
-            match get_most_recent_file_in_dirs(&dirs, INIT_FILE_PREFIX) {
-                Some(path) => path,
-                None => {
-                    info!(
-                        "No initialization tempfile {}* found in {:?}; using the client's root",
-                        INIT_FILE_PREFIX, dirs
+            match InitFile::read(&path) {
+                Ok(init_file) => (Some(init_file), Startup::Explicit),
+                Err(e) => {
+                    eprintln!(
+                        "Failed to read initialization params from {:?}: {}",
+                        path, e
                     );
-                    serve_without_init_file().await;
                     return;
                 }
             }
         }
+        InitFileSource::Scan => match scan_for_init_file() {
+            Some(init_file) => (Some(init_file), Startup::Scanned),
+            None => (None, Startup::NoInitFile),
+        },
     };
 
-    info!("Looking at tempfile: {:?}", tempfile_path);
-    let (cwd, worktree, langs) = match read_initialization_params_from_tempfile(&tempfile_path) {
-        Ok(res) => res,
-        Err(e) if scanned => {
-            info!("Ignoring unreadable {:?}: {}", tempfile_path, e);
-            serve_without_init_file().await;
-            return;
-        }
-        Err(e) => {
-            eprintln!(
-                "Failed to read initialization params from {:?}: {}",
-                tempfile_path, e
-            );
-            return;
-        }
-    };
-
-    // Best effort; failures are logged inside.
-    if !scanned {
-        let _ = fetch_origin_nonblocking(&cwd);
-    }
-
-    let mut backend_root = cwd.clone();
-    if let Some(wt) = worktree {
-        // The worktree header is usually an absolute path (the
-        // code-review-server writes one), but expand ~ and resolve
-        // relative values against the root for other clients.
-        let expanded_wt = expanduser(&wt).unwrap_or_else(|_| PathBuf::from(&wt));
-        let wt_path = if expanded_wt.is_absolute() {
-            expanded_wt
-        } else {
-            std::path::Path::new(&cwd).join(&expanded_wt)
-        };
-        if wt_path.is_dir() {
-            info!("Using worktree at {:?}", wt_path);
-            if let Ok(path_str) = wt_path.into_os_string().into_string() {
-                backend_root = path_str;
-            }
-        } else {
-            info!(
-                "Worktree {:?} does not exist, falling back to root",
-                wt_path
-            );
-        }
-    }
-
-    info!("Starting to create backends");
-    // Only what the init file needs; other languages start lazily on didOpen.
-    // A scanned init file may not be this client's, so wait for `initialize`.
-    let (startup, langs) = if scanned {
-        let fetch_dir = cwd;
-        (Startup::Scanned { langs, fetch_dir }, vec![])
-    } else {
-        (Startup::Explicit, langs)
-    };
-    let (backends, failures) = create_backends_map(langs, &backend_root);
-    info!("Done create backends");
     let (diff_lsp_service, socket) = LspService::new(|client| {
-        DiffLsp::new(client, backends, backend_root.to_string())
-            .with_backend_failures(failures)
-            .with_startup(startup)
+        // Backends start in `initialize`, which brings their configuration: only
+        // what the init file needs; other languages start lazily on didOpen.
+        match init_file {
+            Some(init) => DiffLsp::new(client, BackendsMap::new(), init.backend_root)
+                .with_startup_languages(init.langs)
+                .with_startup_fetch(init.root)
+                .with_startup_warning(init.worktree_warning),
+            None => DiffLsp::new(client, BackendsMap::new(), String::new()),
+        }
+        .with_startup(startup)
     });
 
-    info!("Starting server@{:?}", backend_root);
-    serve(diff_lsp_service, socket).await;
-}
+    info!("Starting server");
 
-async fn serve_without_init_file() {
-    let (service, socket) = LspService::new(|client| {
-        DiffLsp::new(client, Default::default(), String::new()).with_startup(Startup::NoInitFile)
-    });
-    serve(service, socket).await;
-}
-
-async fn serve(service: LspService<DiffLsp>, socket: ClientSocket) {
-    Server::new(tokio::io::stdin(), tokio::io::stdout(), socket)
-        .serve(service)
-        .await;
+    let backends = diff_lsp_service.inner().backends.clone();
+    let old_side = diff_lsp_service.inner().old_side.clone();
+    let stop = StopSignal::default();
+    let server = Server::new(stop.reader(stdin), stdout, socket);
+    stop.run(server.serve(stop.service(diff_lsp_service))).await;
+    tokio::join!(shutdown_backends(&backends), old_side.shutdown());
     info!("Goodbye world.");
     log::logger().flush();
+    // Returning would wait for tokio's blocking read of stdin, which only ends
+    // when the editor closes the pipe.
+    std::process::exit(0);
 }

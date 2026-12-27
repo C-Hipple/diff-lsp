@@ -10,7 +10,10 @@ use std::path::PathBuf;
 use itertools::Itertools;
 use serde_json::Value;
 use tower_lsp::jsonrpc::{Error as LspError, Result as LspResult};
-use tower_lsp::lsp_types::request::{GotoTypeDefinitionParams, GotoTypeDefinitionResponse};
+use tower_lsp::lsp_types::request::{
+    GotoImplementationParams, GotoImplementationResponse, GotoTypeDefinitionParams,
+    GotoTypeDefinitionResponse,
+};
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer};
 
@@ -19,15 +22,25 @@ use anyhow::{anyhow, Result};
 use std::sync::{Arc, LazyLock, OnceLock};
 use tokio::sync::{Mutex, RwLock};
 
+use crate::backend_config::{split_args, BackendConfig, BackendConfigs};
+use crate::backend_events::{labelled_sender, start_forwarder, BackendEvent, EditorSupport};
+use crate::call_hierarchy::{tag_item, untag_item};
+use crate::checkout;
 use crate::client;
-use crate::client_context::{client_root, ClientContext, OpenDocuments, ProjectRoot, Startup};
+use crate::client_context::{client_root, ClientContext, ClientDocuments, SessionRoot, Startup};
 use crate::diagnostics::{
     map_diagnostics_for_diff, publish_diagnostics_from_notification, DiagnosticsMode,
     DiagnosticsStore,
 };
+use crate::folding;
+use crate::hover::map_hover_range;
+use crate::lifecycle::BackendExits;
+use crate::old_side::{OldSide, OldSideQuery, RemovedLinesMode};
+use crate::parsers::file_header::{diff_git_filename, status_filename};
 use crate::reverse_map::{DiffLocationMapper, DiffLocationsMode, ReverseIndex};
 use crate::symbols;
-use crate::utils::{fetch_origin_nonblocking, get_unique_elements};
+use crate::utils::{fetch_on_startup, fetch_origin_nonblocking, get_unique_elements};
+use crate::workspace_symbols::merge_workspace_symbols;
 
 use crate::SupportedFileType;
 use crate::*;
@@ -62,16 +75,37 @@ pub fn spawn_backend(
     dir: &str,
     command_override: Option<(String, Option<String>)>,
 ) -> std::result::Result<client::ClientForBackendServer, BackendFailure> {
-    let (command, args) = command_override.unwrap_or_else(|| get_lsp_for_file_type(file_type));
+    let mut config = BackendConfig::default();
+    if let Some((command, args)) = command_override {
+        config.command = Some(command);
+        config.args = Some(split_args(args));
+    }
+    spawn_configured_backend(file_type, dir, &config)
+}
+
+/// Like [`spawn_backend`], with the user's configuration for the language.
+pub fn spawn_configured_backend(
+    file_type: SupportedFileType,
+    dir: &str,
+    config: &BackendConfig,
+) -> std::result::Result<client::ClientForBackendServer, BackendFailure> {
+    let (command, args) = config.command_line(file_type);
     info!("Starting client for server: {:?} in dir {:?}", command, dir);
-    client::ClientForBackendServer::new(command.clone(), args, dir).map_err(|e| {
-        warn!("Failed to start {} for {:?}: {:?}", command, file_type, e);
-        BackendFailure {
-            file_type,
-            command,
-            reason: "not found".to_string(),
-        }
-    })
+    client::ClientForBackendServer::spawn(command.clone(), &args, dir)
+        .map(|backend| {
+            backend.with_configuration(
+                config.initialization_options_for(file_type),
+                config.settings.clone(),
+            )
+        })
+        .map_err(|e| {
+            warn!("Failed to start {} for {:?}: {:?}", command, file_type, e);
+            BackendFailure {
+                file_type,
+                command,
+                reason: e.to_string(),
+            }
+        })
 }
 
 /// Spawns a backend for each of `active_langs`.  A backend that fails to spawn
@@ -128,21 +162,14 @@ pub fn read_initialization_params_from_tempfile(
             }
             if let Some(caps) = FILE_RE.captures(line) {
                 trace!("caps: {:?}", caps.len());
-                let filename = caps.get(2).unwrap().as_str().to_string();
+                let filename = status_filename(&caps[1], &caps[2]);
                 if let Some(file_type) = SupportedFileType::from_filename(filename) {
                     file_types.push(file_type);
                 }
             } else if let Some(caps) = DIFF_GIT_RE.captures(line) {
-                // Handle diff --git a/foo.rs b/foo.rs
-                // We want the last one, and strip b/
-                let files_part = caps.get(1).unwrap().as_str();
-                let last_file = files_part.split_whitespace().last().unwrap_or("");
-                let filename = if last_file.starts_with("b/") || last_file.starts_with("a/") {
-                    last_file[2..].to_string()
-                } else {
-                    last_file.to_string()
-                };
-                if let Some(file_type) = SupportedFileType::from_filename(filename) {
+                if let Some(file_type) =
+                    SupportedFileType::from_filename(diff_git_filename(&caps[1]))
+                {
                     file_types.push(file_type);
                 }
             }
@@ -162,33 +189,50 @@ pub struct DiffLsp {
     pub client: Client,
     /// Running, initialized backends.  Clone the `Arc` out under a read lock;
     /// don't hold the map lock across backend I/O.
-    pub backends: RwLock<BackendsMap>,
-    /// File types whose backend failed to start; not retried on every didOpen.
-    failed_backends: Mutex<HashSet<SupportedFileType>>,
+    pub backends: Arc<RwLock<BackendsMap>>,
+    /// File types whose backend failed to start or kept crashing; not retried on every didOpen.
+    failed_backends: Arc<Mutex<HashSet<SupportedFileType>>>,
+    /// Reports backends that exit and remembers which ones to restart.
+    exits: BackendExits,
     /// Failures from before the client was ready; shown in `initialized`.
     pending_failures: Mutex<Vec<BackendFailure>>,
+    /// Shown in `initialized`, like `pending_failures`.
+    startup_warning: Mutex<Option<String>>,
+    /// Diff buffers the user has been told don't match the checkout, since
+    /// they were last read.
+    checkout_warned: Mutex<HashSet<Url>>,
     /// Serializes lazy backend startup so a language is only spawned once.
     startup_lock: Mutex<()>,
     /// Test hook: spawn this command instead of the real backend for lazy startups.
     command_override: Option<(String, Option<String>)>,
+    /// Repo to `git fetch` in `initialize`, unless `fetchOnStartup` is false.
+    startup_fetch_repo: Option<String>,
+    /// Languages whose backend is started in `initialize`, once its configuration is known.
+    startup_langs: Vec<SupportedFileType>,
+    /// Set from `initializationOptions.backends`.
+    backend_configs: std::sync::RwLock<BackendConfigs>,
     pub diff_map: Arc<Mutex<HashMap<Url, Arc<ParsedDiff>>>>,
-    pub root: ProjectRoot, // The project root, without a trailing slash.  ~/diff-lsp for example
-    /// Taken in `initialize`.
-    startup: std::sync::Mutex<Startup>,
+    /// The project root, and its symlink-free form that the backends use.
+    project_root: Arc<SessionRoot>,
+    startup: Startup,
     /// Set in `initialize`; see `client_context`.
     context: OnceLock<ClientContext>,
-    documents: OpenDocuments,
+    /// The diff buffers as the client last sent them.
+    documents: ClientDocuments,
     /// How backend locations are mapped back into the diff buffer (initializationOptions.diffLocations).
     pub diff_locations_mode: std::sync::Mutex<DiffLocationsMode>,
     /// Latest backend diagnostics per source file.
     pub diagnostics: Arc<Mutex<DiagnosticsStore>>,
     /// Which diff lines get diagnostics; set from `initializationOptions.diagnostics`.
     pub diagnostics_mode: Arc<std::sync::RwLock<DiagnosticsMode>>,
-    /// Every backend forwards its notifications here (see
-    /// `ClientForBackendServer::set_notification_handler`).
-    notification_tx: tokio::sync::mpsc::UnboundedSender<Value>,
+    /// What the editor declared in `initialize`; passed on to every backend.
+    editor_support: std::sync::RwLock<EditorSupport>,
+    /// Every backend forwards its notifications here (see `labelled_sender`).
+    notification_tx: tokio::sync::mpsc::UnboundedSender<BackendEvent>,
     /// Taken in `initialized`, when the diagnostics task starts.
-    notification_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Value>>>,
+    notification_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<BackendEvent>>>,
+    /// Answers requests on removed lines (initializationOptions.removedLines).
+    pub old_side: Arc<OldSide>,
 }
 
 /// Maps the stored backend diagnostics onto each diff buffer (all of them, or
@@ -205,20 +249,31 @@ async fn publish_diff_diagnostics(
     if mode == DiagnosticsMode::Off {
         return;
     }
-    let to_publish: Vec<(Url, Vec<Diagnostic>)> = {
+    let diffs: Vec<(Url, Arc<ParsedDiff>)> = {
         let diff_map = diff_map.lock().await;
-        let store = store.lock().await;
         diff_map
             .iter()
             .filter(|(uri, _)| only_uri.is_none_or(|only| only == *uri))
-            .map(|(uri, diff)| {
-                (
-                    uri.clone(),
-                    map_diagnostics_for_diff(diff, root, &store, mode),
-                )
-            })
+            .map(|(uri, diff)| (uri.clone(), Arc::clone(diff)))
             .collect()
     };
+    let mut to_publish: Vec<(Url, Vec<Diagnostic>)> = vec![];
+    for (uri, diff) in diffs {
+        let with_diagnostics: HashSet<String> = {
+            let store = store.lock().await;
+            diff.filenames
+                .iter()
+                .filter(|f| {
+                    uri_from_relative_filename(root.to_string(), f)
+                        .is_some_and(|uri| store.get(&uri).is_some())
+                })
+                .cloned()
+                .collect()
+        };
+        let diff = checkout::keep_matching_lines(&diff, root, |f| with_diagnostics.contains(f));
+        let diags = map_diagnostics_for_diff(&diff, root, &*store.lock().await, mode);
+        to_publish.push((uri, diags));
+    }
     for (uri, diags) in to_publish {
         info!("Publishing {} diagnostics to {}", diags.len(), uri);
         client.publish_diagnostics(uri, diags, None).await;
@@ -229,49 +284,71 @@ impl DiffLsp {
     pub fn new(client: Client, backends: BackendsMap, root: String) -> Self {
         let (notification_tx, notification_rx) = tokio::sync::mpsc::unbounded_channel();
         for backend in backends.values() {
-            backend.set_notification_handler(notification_tx.clone());
+            let tx = labelled_sender(&backend.lsp_command, notification_tx.clone());
+            backend.set_notification_handler(tx);
         }
+        let backends = Arc::new(RwLock::new(backends));
+        let failed_backends = Arc::new(Mutex::new(HashSet::new()));
+        let project_root = Arc::new(SessionRoot::new(&root));
+        let old_side = Arc::new(OldSide::new(client.clone(), project_root.clone()));
         let server = DiffLsp {
+            exits: BackendExits::new(client.clone(), backends.clone(), failed_backends.clone()),
             client,
-            backends: RwLock::new(backends),
-            failed_backends: Mutex::new(HashSet::new()),
+            backends,
+            failed_backends,
             pending_failures: Mutex::new(vec![]),
+            startup_warning: Mutex::new(None),
+            checkout_warned: Mutex::new(HashSet::new()),
             startup_lock: Mutex::new(()),
             command_override: None,
+            startup_fetch_repo: None,
+            startup_langs: vec![],
+            backend_configs: std::sync::RwLock::new(BackendConfigs::default()),
             diff_map: Arc::new(Mutex::new(HashMap::new())),
-            root: ProjectRoot::new(root),
-            startup: std::sync::Mutex::new(Startup::Explicit),
+            project_root,
+            startup: Startup::default(),
             context: OnceLock::new(),
-            documents: OpenDocuments::default(),
+            documents: ClientDocuments::default(),
             diff_locations_mode: std::sync::Mutex::new(DiffLocationsMode::default()),
             diagnostics: Arc::new(Mutex::new(DiagnosticsStore::new())),
             diagnostics_mode: Arc::new(std::sync::RwLock::new(DiagnosticsMode::default())),
+            editor_support: std::sync::RwLock::new(EditorSupport::default()),
             notification_tx,
             notification_rx: Mutex::new(Some(notification_rx)),
+            old_side,
         };
         info!("Starting server: {:?}", server);
         server
     }
 
-    /// Records backends that failed to start before the server was created
-    /// (see [`create_backends_map`]).  They are reported to the user once the
-    /// client is initialized and are not retried.
-    pub fn with_backend_failures(self, failures: Vec<BackendFailure>) -> Self {
-        {
-            let mut failed = self.failed_backends.try_lock().unwrap();
-            failed.extend(failures.iter().map(|f| f.file_type));
-        }
-        self.pending_failures.try_lock().unwrap().extend(failures);
+    /// Starts the backends for `langs` during `initialize`.  Failures are
+    /// reported once the client is initialized and are not retried.
+    pub fn with_startup_languages(mut self, langs: Vec<SupportedFileType>) -> Self {
+        self.startup_langs = langs;
         self
     }
 
-    /// Leaves what isn't known yet, or isn't certain, to `initialize`.
+    /// Runs `git fetch origin` in `repo_path` during `initialize`, where the
+    /// editor's `fetchOnStartup` option is first known.
+    pub fn with_startup_fetch(mut self, repo_path: String) -> Self {
+        self.startup_fetch_repo = Some(repo_path);
+        self
+    }
+
+    /// A warning to show the user once the client is initialized.
+    pub fn with_startup_warning(mut self, warning: Option<String>) -> Self {
+        self.startup_warning = Mutex::new(warning);
+        self
+    }
+
+    /// Where the root and the other startup settings came from.  They are
+    /// dropped in `initialize` if the client turns out to provide them itself.
     pub fn with_startup(mut self, startup: Startup) -> Self {
-        self.startup = std::sync::Mutex::new(startup);
+        self.startup = startup;
         self
     }
 
-    /// Test hook: use `command` (with optional args) for every lazily started backend.
+    /// Test hook: use `command` (with optional args) for every backend we start.
     pub fn with_command_override(mut self, command: String, args: Option<String>) -> Self {
         self.command_override = Some((command, args));
         self
@@ -282,8 +359,71 @@ impl DiffLsp {
         self.failed_backends.lock().await.contains(&file_type)
     }
 
+    fn backend_config(&self, file_type: SupportedFileType) -> BackendConfig {
+        let mut config = self
+            .backend_configs
+            .read()
+            .map(|configs| configs.get(file_type))
+            .unwrap_or_default();
+        if let Some((command, args)) = self.command_override.clone() {
+            config.command = Some(command);
+            config.args = Some(split_args(args));
+        }
+        config
+    }
+
+    /// Remembers a failure from before the client is ready for showMessage;
+    /// `initialized` reports it.
+    async fn defer_failure(&self, failure: BackendFailure) {
+        self.failed_backends.lock().await.insert(failure.file_type);
+        self.pending_failures.lock().await.push(failure);
+    }
+
+    /// Spawns the backends for the startup languages, without initializing them.
+    async fn spawn_startup_backends(&self) {
+        for file_type in self.startup_langs.iter().copied().unique() {
+            let config = self.backend_config(file_type);
+            if config.disabled {
+                info!("Backend for {:?} is disabled", file_type);
+                continue;
+            }
+            if self.get_backend(file_type).await.is_some() {
+                continue;
+            }
+            match spawn_configured_backend(file_type, self.root(), &config) {
+                Ok(backend) => {
+                    backend.set_notification_handler(labelled_sender(
+                        &backend.lsp_command,
+                        self.notification_tx.clone(),
+                    ));
+                    self.backends
+                        .write()
+                        .await
+                        .insert(file_type, Arc::new(backend));
+                }
+                Err(failure) => self.defer_failure(failure).await,
+            }
+        }
+    }
+
     async fn get_backend(&self, file_type: SupportedFileType) -> Option<BackendHandle> {
-        self.backends.read().await.get(&file_type).cloned()
+        let backend = self.backends.read().await.get(&file_type).cloned()?;
+        if backend.has_exited() {
+            self.exits.handle_exit(file_type).await;
+            return None;
+        }
+        Some(backend)
+    }
+
+    /// The running backend for `file_type`, restarted first if it crashed.
+    async fn get_or_restart_backend(&self, file_type: SupportedFileType) -> Option<BackendHandle> {
+        if let Some(backend) = self.get_backend(file_type).await {
+            return Some(backend);
+        }
+        if self.exits.has_crashed(file_type) {
+            return self.ensure_backend(file_type).await;
+        }
+        None
     }
 
     async fn all_backends(&self) -> Vec<(SupportedFileType, BackendHandle)> {
@@ -313,6 +453,11 @@ impl DiffLsp {
         if self.backend_failed(file_type).await {
             return None;
         }
+        let config = self.backend_config(file_type);
+        if config.disabled {
+            debug!("Backend for {:?} is disabled", file_type);
+            return None;
+        }
 
         let _guard = self.startup_lock.lock().await;
         // Re-check: another task may have started it while we waited.
@@ -324,15 +469,18 @@ impl DiffLsp {
         }
 
         info!("Lazily starting backend for {:?}", file_type);
-        let backend = match spawn_backend(file_type, &self.root, self.command_override.clone()) {
+        let backend = match spawn_configured_backend(file_type, self.root(), &config) {
             Ok(b) => b,
             Err(failure) => {
                 self.report_failure(failure).await;
                 return None;
             }
         };
-        backend.set_notification_handler(self.notification_tx.clone());
-        if let Err(e) = backend.initialize().await {
+        backend.set_notification_handler(labelled_sender(
+            &backend.lsp_command,
+            self.notification_tx.clone(),
+        ));
+        if let Err(e) = backend.initialize_for(&self.editor_support()).await {
             warn!(
                 "Backend {} failed to initialize: {:?}",
                 backend.lsp_command, e
@@ -348,45 +496,24 @@ impl DiffLsp {
         backend.initialized().await;
 
         let handle = Arc::new(backend);
+        // A restarted one is told about the diffs that were already open.
+        handle
+            .sync_documents(file_type, self.source_files(file_type))
+            .await;
         self.backends
             .write()
             .await
             .insert(file_type, handle.clone());
+        self.exits.watch(file_type, &handle);
         Some(handle)
+    }
+
+    fn root(&self) -> &str {
+        self.project_root.given()
     }
 
     fn context(&self) -> ClientContext {
         self.context.get().copied().unwrap_or_default()
-    }
-
-    /// Settles what the client provides and what the init file does, and
-    /// starts the backends that were waiting for that.
-    async fn set_up_context(&self, params: &InitializeParams) {
-        let startup = std::mem::take(&mut *self.startup.lock().unwrap());
-        let (context, startup) = ClientContext::new(params, startup);
-        info!("Client context: {:?}, {:?}", context, startup);
-        let _ = self.context.set(context);
-        match startup {
-            Startup::Explicit => {}
-            Startup::Scanned { langs, fetch_dir } => {
-                fetch_origin_nonblocking(&fetch_dir);
-                let (backends, failures) = create_backends_map(langs, &self.root);
-                for backend in backends.values() {
-                    backend.set_notification_handler(self.notification_tx.clone());
-                }
-                self.backends.write().await.extend(backends);
-                self.failed_backends
-                    .lock()
-                    .await
-                    .extend(failures.iter().map(|f| f.file_type));
-                self.pending_failures.lock().await.extend(failures);
-            }
-            Startup::NoInitFile => {
-                self.root.set_from_client(client_root(params));
-                info!("Using the client's root {:?}", *self.root);
-                fetch_origin_nonblocking(&self.root);
-            }
-        }
     }
 
     async fn get_diff(&self, uri: &Url) -> Option<Arc<ParsedDiff>> {
@@ -436,11 +563,22 @@ impl DiffLsp {
             debug!("Position is on a removed line; nothing to query");
             return None;
         }
-        let Some(backend) = self.get_backend(source_map.file_type).await else {
+        let Some(backend) = self.get_or_restart_backend(source_map.file_type).await else {
             info!("No running backend for {:?}", source_map.file_type);
             return None;
         };
-        let uri = uri_from_relative_filename(self.root.clone(), &source_map.file_name)?;
+        let uri = self.project_root.backend_uri(&source_map.file_name)?;
+        if !checkout::line_matches(self.root(), &source_map) {
+            self.warn_checkout_mismatch(&params.text_document.uri, &source_map.file_name)
+                .await;
+            return None;
+        }
+        let diff_uri = &params.text_document.uri;
+        if self.checkout_warned.lock().await.contains(diff_uri) {
+            // The right commit may have been checked out since; the backends
+            // still have the text from before.
+            self.sync_documents().await;
+        }
         let mapped = TextDocumentPositionParams {
             text_document: TextDocumentIdentifier { uri },
             // The source map's lines are 1-indexed; the client's column
@@ -448,6 +586,61 @@ impl DiffLsp {
             position: source_map.source_position(params.position),
         };
         Some((backend, mapped, source_map))
+    }
+
+    /// Tells the user the checkout isn't the diff's, once per diff buffer
+    /// until it is read again.
+    async fn warn_checkout_mismatch(&self, diff_uri: &Url, filename: &str) {
+        let message = checkout::mismatch_message(self.root(), filename);
+        info!("{}", message);
+        if self.checkout_warned.lock().await.insert(diff_uri.clone()) {
+            self.client
+                .show_message(MessageType::WARNING, message)
+                .await;
+        }
+    }
+
+    /// The running backend a call hierarchy item came from, and the item as
+    /// that backend sent it.
+    async fn call_hierarchy_backend(
+        &self,
+        item: CallHierarchyItem,
+    ) -> Option<(SupportedFileType, BackendHandle, CallHierarchyItem)> {
+        let (file_type, mut item) = untag_item(item)?;
+        item.uri = self.project_root.to_backend_uri(item.uri);
+        let Some(backend) = self.get_or_restart_backend(file_type).await else {
+            info!("No running backend for {:?}", file_type);
+            return None;
+        };
+        Some((file_type, backend, item))
+    }
+
+    /// A backend's call hierarchy item as the editor gets it.
+    fn editor_item(
+        &self,
+        mut item: CallHierarchyItem,
+        file_type: SupportedFileType,
+    ) -> CallHierarchyItem {
+        item.uri = self.project_root.editor_uri(item.uri);
+        tag_item(item, file_type)
+    }
+
+    /// The old-side query for a position on a removed line; `None` for any
+    /// other line, or when it can't be answered.
+    async fn old_side_query(&self, params: &TextDocumentPositionParams) -> Option<OldSideQuery> {
+        if self.old_side.mode() == RemovedLinesMode::Off {
+            return None;
+        }
+        let diff = self.get_diff(&params.text_document.uri).await?;
+        self.old_side
+            .query(
+                diff,
+                params,
+                self.diff_locations_mode(),
+                |file_type| self.backend_config(file_type),
+                self.editor_support(),
+            )
+            .await
     }
 
     fn diff_locations_mode(&self) -> DiffLocationsMode {
@@ -460,14 +653,16 @@ impl DiffLsp {
         diff_uri: &Url,
         locs: Option<Vec<Location>>,
     ) -> Option<Vec<Location>> {
-        let (locs, mode) = (locs?, self.diff_locations_mode());
+        let locs = self.project_root.editor_locations(locs?);
+        let mode = self.diff_locations_mode();
         let Some(diff) = self.get_diff(diff_uri).await else {
             return Some(locs);
         };
+        let diff = checkout::keep_matching_lines(&diff, self.root(), |_| true);
         let index = ReverseIndex::from_diff(&diff);
         let mapper = DiffLocationMapper {
             index: &index,
-            root: &self.root,
+            root: self.root(),
             diff_uri,
         };
         Some(mapper.map_locations(locs, mode))
@@ -479,17 +674,26 @@ impl DiffLsp {
         diff_uri: &Url,
         resp: Option<GotoDefinitionResponse>,
     ) -> Option<GotoDefinitionResponse> {
-        let (resp, mode) = (resp?, self.diff_locations_mode());
+        let resp = self.project_root.editor_definition(resp?);
+        let mode = self.diff_locations_mode();
         let Some(diff) = self.get_diff(diff_uri).await else {
             return Some(resp);
         };
+        let diff = checkout::keep_matching_lines(&diff, self.root(), |_| true);
         let index = ReverseIndex::from_diff(&diff);
         let mapper = DiffLocationMapper {
             index: &index,
-            root: &self.root,
+            root: self.root(),
             diff_uri,
         };
         Some(mapper.map_definition_response(resp, mode))
+    }
+
+    fn editor_support(&self) -> EditorSupport {
+        self.editor_support
+            .read()
+            .map(|s| s.clone())
+            .unwrap_or_default()
     }
 
     fn diagnostics_mode(&self) -> DiagnosticsMode {
@@ -504,14 +708,15 @@ impl DiffLsp {
             &self.diff_map,
             &self.diagnostics,
             self.diagnostics_mode(),
-            &self.root,
+            self.root(),
             Some(uri),
         )
         .await;
     }
 
     /// Starts the task that stores `publishDiagnostics` from the backends and
-    /// republishes the diff buffers whenever they change.  Runs once.
+    /// republishes the diff buffers whenever they change.  Everything else goes
+    /// to the progress/message forwarder.  Runs once.
     async fn start_diagnostics_task(&self) {
         let Some(mut rx) = self.notification_rx.lock().await.take() else {
             return;
@@ -520,12 +725,19 @@ impl DiffLsp {
         let diff_map = self.diff_map.clone();
         let store = self.diagnostics.clone();
         let mode = self.diagnostics_mode.clone();
-        let root = self.root.clone();
+        let project_root = self.project_root.clone();
+        let forward_tx = start_forwarder(self.client.clone(), &self.editor_support());
         tokio::spawn(async move {
-            while let Some(msg) = rx.recv().await {
-                let Some(params) = publish_diagnostics_from_notification(&msg) else {
+            while let Some(event) = rx.recv().await {
+                let diagnostics = event
+                    .notification
+                    .as_ref()
+                    .and_then(publish_diagnostics_from_notification);
+                let Some(params) = diagnostics else {
+                    let _ = forward_tx.send(event);
                     continue;
                 };
+                let params = project_root.editor_diagnostics(params);
                 debug!(
                     "Backend published {} diagnostics for {}",
                     params.diagnostics.len(),
@@ -535,37 +747,93 @@ impl DiffLsp {
                     continue;
                 }
                 let mode = mode.read().map(|m| *m).unwrap_or_default();
-                publish_diff_diagnostics(&client, &diff_map, &store, mode, &root, None).await;
+                publish_diff_diagnostics(
+                    &client,
+                    &diff_map,
+                    &store,
+                    mode,
+                    project_root.given(),
+                    None,
+                )
+                .await;
             }
         });
     }
 
-    async fn refresh_file(&self, uri: &Url) -> Option<Arc<ParsedDiff>> {
-        let real_path = uri.path();
+    /// The source files of one type in any of the open diff buffers.
+    async fn source_files(&self, file_type: SupportedFileType) -> Vec<Url> {
+        let diffs: Vec<_> = self.diff_map.lock().await.values().cloned().collect();
+        diffs
+            .iter()
+            .flat_map(|diff| &diff.filenames)
+            .unique()
+            .filter(|f| SupportedFileType::from_filename(f.to_string()) == Some(file_type))
+            .filter_map(|f| self.project_root.backend_uri(f))
+            .collect()
+    }
+
+    /// Tells the running backends about source files that were added to or
+    /// dropped from the open diff buffers, or changed on disk.
+    async fn sync_documents(&self) {
+        for (file_type, backend) in self.all_backends().await {
+            backend
+                .sync_documents(file_type, self.source_files(file_type))
+                .await;
+        }
+    }
+
+    /// `sync_documents`, then starts the backends `diffs` need that aren't
+    /// running yet; those can be slow, so the running ones go first.
+    async fn sync_and_start_backends(&self, diffs: &[Arc<ParsedDiff>]) {
+        self.sync_documents().await;
+        let file_types: Vec<_> = diffs
+            .iter()
+            .flat_map(|diff| &diff.filenames)
+            .filter_map(|f| SupportedFileType::from_filename(f.clone()))
+            .unique()
+            .collect();
+        for file_type in file_types {
+            if self.get_backend(file_type).await.is_some() {
+                continue;
+            }
+            if let Some(backend) = self.ensure_backend(file_type).await {
+                backend
+                    .sync_documents(file_type, self.source_files(file_type))
+                    .await;
+            }
+        }
+    }
+
+    /// Re-reads and parses a diff buffer.  With `only_if_open`, a buffer that
+    /// was closed in the meantime stays closed.
+    async fn refresh_file(&self, uri: &Url, only_if_open: bool) -> Option<Arc<ParsedDiff>> {
+        let context = self.context();
+        if context.client_text {
+            return self.refresh_from_client_text(uri).await;
+        }
+        let document = self.documents.get(uri);
+        let real_path = uri
+            .to_file_path()
+            .unwrap_or_else(|_| PathBuf::from(uri.path()));
         debug!("Calling refresh_file for the real path: {:?}", real_path);
 
-        let context = self.context();
-        let document = self.documents.get(uri);
-        let language_id = document.as_ref().map(|d| d.language_id.clone());
-        if context.client_text {
-            let diff = document.and_then(|d| context.parse(&d.text, language_id.as_deref()));
-            return self.replace_diff(uri, diff).await;
-        }
-
-        let contents = match (fs::read_to_string(real_path), document) {
-            (Ok(contents), _) => contents,
-            (Err(_), Some(document)) if uri.scheme() != "file" => document.text,
-            (Err(e), _) => {
+        let contents = match fs::read_to_string(&real_path) {
+            Ok(contents) => contents,
+            Err(e) => {
                 warn!("Unable to read diff buffer file {:?}: {}", real_path, e);
                 return None;
             }
         };
-        if let Some(diff) = context.parse(&contents, language_id.as_deref()) {
+        let language_id = document.as_ref().map(|d| d.language_id.as_str());
+        if let Some(diff) = context.parse(&contents, language_id) {
             let diff = Arc::new(diff);
+            self.checkout_warned.lock().await.remove(uri);
             let mut diff_map = self.diff_map.lock().await;
 
             if let Some(diff_before) = diff_map.get(uri) {
                 debug!("Diff before len: {:?}", diff_before.lines_map.len());
+            } else if only_if_open {
+                return None;
             }
             debug!("Diff new len: {:?}", diff.lines_map.len());
 
@@ -576,29 +844,53 @@ impl DiffLsp {
         }
     }
 
-    /// Stores what the client's text parsed to.  A buffer that is closed or no
+    /// Parses the text the client last sent.  A buffer that is closed or no
     /// longer a diff loses its mapping and its diagnostics.
-    async fn replace_diff(&self, uri: &Url, diff: Option<ParsedDiff>) -> Option<Arc<ParsedDiff>> {
-        if let Some(diff) = diff.map(Arc::new) {
-            self.diff_map
-                .lock()
-                .await
-                .insert(uri.clone(), Arc::clone(&diff));
+    async fn refresh_from_client_text(&self, uri: &Url) -> Option<Arc<ParsedDiff>> {
+        let mut diff_map = self.diff_map.lock().await;
+        // Read under the lock: handlers run concurrently, and an older text
+        // must not replace a newer one.
+        let diff = self
+            .documents
+            .get(uri)
+            .and_then(|d| self.context().parse(&d.text, Some(&d.language_id)))
+            .map(Arc::new);
+        if let Some(diff) = diff {
+            diff_map.insert(uri.clone(), Arc::clone(&diff));
+            drop(diff_map);
+            self.checkout_warned.lock().await.remove(uri);
             return Some(diff);
         }
-        let had_diff = self.diff_map.lock().await.remove(uri).is_some();
-        if had_diff && self.diagnostics_mode() != DiagnosticsMode::Off {
+        let had_diff = diff_map.remove(uri).is_some();
+        drop(diff_map);
+        if had_diff {
+            self.clear_diagnostics(uri).await;
+        }
+        None
+    }
+
+    async fn clear_diagnostics(&self, uri: &Url) {
+        if self.diagnostics_mode() != DiagnosticsMode::Off {
             self.client
                 .publish_diagnostics(uri.clone(), vec![], None)
                 .await;
         }
-        None
     }
 }
 
 #[tower_lsp::async_trait]
 impl LanguageServer for DiffLsp {
     async fn initialize(&self, params: InitializeParams) -> LspResult<InitializeResult> {
+        let (context, startup) = ClientContext::new(&params, self.startup);
+        info!("Client context: {:?}, {:?}", context, startup);
+        let _ = self.context.set(context);
+        let has_init_file = startup != Startup::NoInitFile;
+        if !has_init_file {
+            self.project_root.set_from_client(&client_root(&params));
+            info!("Using the client's root {:?}", self.root());
+            // It's about the init file's worktree.
+            self.startup_warning.lock().await.take();
+        }
         let mode =
             DiffLocationsMode::from_initialization_options(params.initialization_options.as_ref());
         info!("diffLocations mode: {:?}", mode);
@@ -609,26 +901,63 @@ impl LanguageServer for DiffLsp {
         if let Ok(mut m) = self.diagnostics_mode.write() {
             *m = diagnostics_mode;
         }
-        self.set_up_context(&params).await;
+        let fetch_repo = if has_init_file {
+            self.startup_fetch_repo.as_deref()
+        } else {
+            Some(self.root())
+        };
+        if let Some(repo) = fetch_repo {
+            if fetch_on_startup(params.initialization_options.as_ref()) {
+                // Best effort; failures are logged inside.
+                let _ = fetch_origin_nonblocking(repo);
+            }
+        }
+        let configs =
+            BackendConfigs::from_initialization_options(params.initialization_options.as_ref());
+        if let Ok(mut c) = self.backend_configs.write() {
+            *c = configs;
+        }
+        let editor_support = EditorSupport::from_capabilities(&params.capabilities);
+        info!("Editor support: {:?}", editor_support);
+        if let Ok(mut s) = self.editor_support.write() {
+            *s = editor_support.clone();
+        }
+        self.old_side
+            .set_mode(RemovedLinesMode::from_initialization_options(
+                params.initialization_options.as_ref(),
+            ));
         info!("Starting initialize");
+        if has_init_file {
+            self.spawn_startup_backends().await;
+        }
+        let mut initializing = tokio::task::JoinSet::new();
         for (file_type, backend) in self.all_backends().await {
             info!(
                 "Diff LSP doing initialize for backend: {:?}",
                 backend.lsp_command
             );
-            if let Err(e) = backend.initialize().await {
+            let editor_support = editor_support.clone();
+            initializing.spawn(async move {
+                let result = backend.initialize_for(&editor_support).await;
+                (file_type, backend, result)
+            });
+        }
+        while let Some(joined) = initializing.join_next().await {
+            let Ok((file_type, backend, result)) = joined else {
+                continue;
+            };
+            if let Err(e) = result {
                 warn!(
                     "Backend {} failed to initialize: {}",
                     backend.lsp_command, e
                 );
                 self.backends.write().await.remove(&file_type);
-                self.failed_backends.lock().await.insert(file_type);
-                // The client isn't ready for showMessage until `initialized`.
-                self.pending_failures.lock().await.push(BackendFailure {
+                self.defer_failure(BackendFailure {
                     file_type,
                     command: backend.lsp_command.clone(),
                     reason: "failed to initialize".to_string(),
-                });
+                })
+                .await;
             }
         }
 
@@ -638,7 +967,7 @@ impl LanguageServer for DiffLsp {
                 version: Some("0.1.0".to_string()),
             }),
             capabilities: ServerCapabilities {
-                text_document_sync: Some(self.context().sync_options().into()),
+                text_document_sync: Some(context.sync_options().into()),
                 execute_command_provider: Some(ExecuteCommandOptions {
                     commands: SUPPORTED_COMMANDS.iter().map(|c| c.to_string()).collect(),
                     ..Default::default()
@@ -648,6 +977,10 @@ impl LanguageServer for DiffLsp {
                 references_provider: Some(OneOf::Left(true)),
                 type_definition_provider: Some(TypeDefinitionProviderCapability::Simple(true)),
                 document_symbol_provider: Some(OneOf::Left(true)),
+                implementation_provider: Some(ImplementationProviderCapability::Simple(true)),
+                call_hierarchy_provider: Some(CallHierarchyServerCapability::Simple(true)),
+                workspace_symbol_provider: Some(OneOf::Left(true)),
+                folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
                 ..ServerCapabilities::default()
             },
         });
@@ -659,18 +992,24 @@ impl LanguageServer for DiffLsp {
         info!("Starting Initialized");
         self.start_diagnostics_task().await;
         let pending: Vec<BackendFailure> = self.pending_failures.lock().await.drain(..).collect();
+        if let Some(warning) = self.startup_warning.lock().await.take() {
+            self.client
+                .show_message(MessageType::WARNING, warning)
+                .await;
+        }
         for failure in pending {
             warn!("Backend disabled: {}", failure.user_message());
             self.client
                 .show_message(MessageType::WARNING, failure.user_message())
                 .await;
         }
-        for (_, backend) in self.all_backends().await {
+        for (file_type, backend) in self.all_backends().await {
             info!(
                 "Diff LSP doing initialized for backend: {:?}",
                 backend.lsp_command
             );
             backend.initialized().await;
+            self.exits.watch(file_type, &backend);
         }
         info!("Finished all initialized");
     }
@@ -690,16 +1029,18 @@ impl LanguageServer for DiffLsp {
                 let diff_map = self.diff_map.lock().await;
                 diff_map.keys().cloned().collect::<Vec<_>>()
             };
+            let mut diffs = vec![];
             for key in keys {
                 info!("Starting refresh of {:?}", key);
-                self.refresh_file(&key).await;
+                diffs.extend(self.refresh_file(&key, true).await);
                 self.publish_diagnostics_for(&key).await;
                 info!("Finished refresh of {:?}", key);
             }
-            fetch_origin_nonblocking(&self.root);
+            self.sync_and_start_backends(&diffs).await;
+            fetch_origin_nonblocking(self.root());
             Ok(None)
         } else if params.command == "fetch" {
-            if let Some(mut child) = fetch_origin_nonblocking(&self.root) {
+            if let Some(mut child) = fetch_origin_nonblocking(self.root()) {
                 let _ = child.wait().await;
             }
             Ok(None)
@@ -720,55 +1061,36 @@ impl LanguageServer for DiffLsp {
             "Doing hover: {:?}-{:?}",
             position.position.line, position.position.character,
         );
-        let Some((backend, mapped, _)) = self.map_position(position).await else {
+        let (diff_uri, line) = (position.text_document.uri.clone(), position.position.line);
+        if let Some(old) = self.old_side_query(position).await {
+            return Ok(old.hover(params).await);
+        }
+        let Some((backend, mapped, source_map)) = self.map_position(position).await else {
             return Ok(None);
         };
         let mapped_params = HoverParams {
             text_document_position_params: mapped,
             work_done_progress_params: params.work_done_progress_params,
         };
-        Ok(backend.hover(mapped_params).await.unwrap_or_else(|e| {
+        let mut hover = backend.hover(mapped_params).await.unwrap_or_else(|e| {
             warn!("Backend request failed: {:?}", e);
             None
-        }))
+        });
+        if let Some(hover) = hover.as_mut() {
+            if let (Some(range), Some(diff)) = (hover.range, self.get_diff(&diff_uri).await) {
+                let diff = checkout::keep_matching_lines(&diff, self.root(), |f| {
+                    f == source_map.file_name
+                });
+                hover.range = map_hover_range(&diff, line, &source_map, range);
+            }
+        }
+        Ok(hover)
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
         self.documents.open(&params.text_document);
-        if let Some(diff) = self.refresh_file(&params.text_document.uri).await {
-            let filtered_files: Vec<String> = diff.filenames.clone().into_iter().unique().collect();
-            for filename in filtered_files {
-                let Some(filetype) = SupportedFileType::from_filename(filename.clone()) else {
-                    continue;
-                };
-                let Some(file_uri) = uri_from_relative_filename(self.root.clone(), &filename)
-                else {
-                    continue;
-                };
-
-                if let Some(backend) = self.ensure_backend(filetype).await {
-                    let mut these_params = params.clone();
-                    // Here we need to break the LSP contract and use the originator's didOpen URI to read the contents of the file.
-                    these_params.text_document.uri = file_uri;
-
-                    let full_path = these_params
-                        .text_document
-                        .uri
-                        .as_str()
-                        .replace("file://", "");
-                    info!("Opening filename: {:?}", full_path);
-                    let text_result = fs::read_to_string(&full_path);
-                    match text_result {
-                        Ok(text) => {
-                            these_params.text_document.text = text;
-                            backend.did_open(&these_params).await;
-                        }
-                        Err(_) => {
-                            info!("Skipping opening file {:?}", full_path);
-                        }
-                    }
-                }
-            }
+        if let Some(diff) = self.refresh_file(&params.text_document.uri, false).await {
+            self.sync_and_start_backends(&[diff]).await;
         }
         self.publish_diagnostics_for(&params.text_document.uri)
             .await;
@@ -778,31 +1100,36 @@ impl LanguageServer for DiffLsp {
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
         debug!("Calling did_change {:?}", params.text_document);
         let uri = params.text_document.uri.clone();
-        let reads_disk = !self.context().client_text && uri.scheme() == "file";
-        if reads_disk || !self.documents.change(params) {
+        if !self.context().client_text || !self.documents.change(params) {
             return;
         }
         let before = self.get_diff(&uri).await;
-        let Some(diff) = self.refresh_file(&uri).await else {
-            return;
+        let after = self.refresh_file(&uri, true).await;
+        let files = |diff: &Option<Arc<ParsedDiff>>| -> HashSet<String> {
+            diff.iter().flat_map(|d| d.filenames.clone()).collect()
         };
-        let is_open = |f: &String| before.as_ref().is_some_and(|b| b.filenames.contains(f));
-        if diff.filenames.iter().all(is_open) {
-            self.publish_diagnostics_for(&uri).await;
-        } else if let Some(text_document) = self.documents.get(&uri) {
-            // The backends need to hear about the new files.
-            self.did_open(DidOpenTextDocumentParams { text_document })
-                .await;
+        if files(&before) != files(&after) {
+            self.sync_and_start_backends(after.as_slice()).await;
         }
+        self.publish_diagnostics_for(&uri).await;
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
         info!("Calling did_close {:?}", params);
-        self.documents.close(&params.text_document.uri);
-        self.refresh_file(&params.text_document.uri).await;
+        let uri = params.text_document.uri;
+        self.documents.close(&uri);
+        let was_open = self.diff_map.lock().await.remove(&uri).is_some();
+        if was_open {
+            self.clear_diagnostics(&uri).await;
+        }
+        self.sync_documents().await;
     }
 
     async fn references(&self, params: ReferenceParams) -> LspResult<Option<Vec<Location>>> {
+        if let Some(old) = self.old_side_query(&params.text_document_position).await {
+            let locations = old.references(params).await;
+            return Ok(locations.map(|l| self.project_root.editor_locations(l)));
+        }
         let diff_uri = params.text_document_position.text_document.uri.clone();
         let Some((backend, mapped, _)) = self.map_position(&params.text_document_position).await
         else {
@@ -825,6 +1152,13 @@ impl LanguageServer for DiffLsp {
         &self,
         params: GotoDefinitionParams,
     ) -> LspResult<Option<GotoDefinitionResponse>> {
+        if let Some(old) = self
+            .old_side_query(&params.text_document_position_params)
+            .await
+        {
+            let response = old.goto_definition(params).await;
+            return Ok(response.map(|r| self.project_root.editor_definition(r)));
+        }
         let diff_uri = params
             .text_document_position_params
             .text_document
@@ -853,6 +1187,13 @@ impl LanguageServer for DiffLsp {
         &self,
         params: GotoTypeDefinitionParams,
     ) -> LspResult<Option<GotoTypeDefinitionResponse>> {
+        if let Some(old) = self
+            .old_side_query(&params.text_document_position_params)
+            .await
+        {
+            let response = old.goto_type_definition(params).await;
+            return Ok(response.map(|r| self.project_root.editor_definition(r)));
+        }
         let diff_uri = params
             .text_document_position_params
             .text_document
@@ -877,6 +1218,151 @@ impl LanguageServer for DiffLsp {
         }
     }
 
+    async fn goto_implementation(
+        &self,
+        params: GotoImplementationParams,
+    ) -> LspResult<Option<GotoImplementationResponse>> {
+        let diff_uri = params
+            .text_document_position_params
+            .text_document
+            .uri
+            .clone();
+        let Some((backend, mapped, _)) = self
+            .map_position(&params.text_document_position_params)
+            .await
+        else {
+            return Ok(None);
+        };
+        let mapped_params = GotoImplementationParams {
+            text_document_position_params: mapped,
+            ..params
+        };
+        match backend.goto_implementation(&mapped_params).await {
+            Ok(res) => Ok(self.map_definition_to_diff(&diff_uri, res).await),
+            Err(e) => {
+                warn!("Backend request failed: {:?}", e);
+                Ok(None)
+            }
+        }
+    }
+
+    // Call hierarchy items keep their source file locations whatever
+    // diffLocations says: clients send them back to ask for their calls, and
+    // the ranges of those calls are positions in the same file.
+    async fn prepare_call_hierarchy(
+        &self,
+        params: CallHierarchyPrepareParams,
+    ) -> LspResult<Option<Vec<CallHierarchyItem>>> {
+        let Some((backend, mapped, source_map)) = self
+            .map_position(&params.text_document_position_params)
+            .await
+        else {
+            return Ok(None);
+        };
+        let mapped_params = CallHierarchyPrepareParams {
+            text_document_position_params: mapped,
+            ..params
+        };
+        let items = backend
+            .prepare_call_hierarchy(&mapped_params)
+            .await
+            .unwrap_or_else(|e| {
+                warn!("Backend request failed: {:?}", e);
+                None
+            });
+        Ok(items.map(|items| {
+            items
+                .into_iter()
+                .map(|item| self.editor_item(item, source_map.file_type))
+                .collect()
+        }))
+    }
+
+    async fn incoming_calls(
+        &self,
+        params: CallHierarchyIncomingCallsParams,
+    ) -> LspResult<Option<Vec<CallHierarchyIncomingCall>>> {
+        let Some((file_type, backend, item)) = self.call_hierarchy_backend(params.item).await
+        else {
+            return Ok(None);
+        };
+        let params = CallHierarchyIncomingCallsParams { item, ..params };
+        let calls = backend.incoming_calls(&params).await.unwrap_or_else(|e| {
+            warn!("Backend request failed: {:?}", e);
+            None
+        });
+        Ok(calls.map(|calls| {
+            calls
+                .into_iter()
+                .map(|call| CallHierarchyIncomingCall {
+                    from: self.editor_item(call.from, file_type),
+                    from_ranges: call.from_ranges,
+                })
+                .collect()
+        }))
+    }
+
+    async fn outgoing_calls(
+        &self,
+        params: CallHierarchyOutgoingCallsParams,
+    ) -> LspResult<Option<Vec<CallHierarchyOutgoingCall>>> {
+        let Some((file_type, backend, item)) = self.call_hierarchy_backend(params.item).await
+        else {
+            return Ok(None);
+        };
+        let params = CallHierarchyOutgoingCallsParams { item, ..params };
+        let calls = backend.outgoing_calls(&params).await.unwrap_or_else(|e| {
+            warn!("Backend request failed: {:?}", e);
+            None
+        });
+        Ok(calls.map(|calls| {
+            calls
+                .into_iter()
+                .map(|call| CallHierarchyOutgoingCall {
+                    to: self.editor_item(call.to, file_type),
+                    from_ranges: call.from_ranges,
+                })
+                .collect()
+        }))
+    }
+
+    /// Asks every running backend; one that fails is left out of the result.
+    async fn symbol(
+        &self,
+        params: WorkspaceSymbolParams,
+    ) -> LspResult<Option<Vec<SymbolInformation>>> {
+        // Fixed order, so the result doesn't change between calls.
+        let mut backends: HashMap<_, _> = self.all_backends().await.into_iter().collect();
+        let requests: Vec<_> = SupportedFileType::iter()
+            .filter_map(|file_type| backends.remove(&file_type))
+            .map(|backend| {
+                let params = params.clone();
+                tokio::spawn(async move { backend.workspace_symbol(&params).await })
+            })
+            .collect();
+        let mut results = vec![];
+        for request in requests {
+            match request.await {
+                Ok(Ok(symbols)) => results.push(symbols.unwrap_or_default()),
+                Ok(Err(e)) => warn!("Backend request failed: {:?}", e),
+                Err(e) => warn!("Workspace symbol task failed: {:?}", e),
+            }
+        }
+        let mut symbols = merge_workspace_symbols(results);
+        for symbol in &mut symbols {
+            symbol.location.uri = self.project_root.editor_uri(symbol.location.uri.clone());
+        }
+        Ok(Some(symbols))
+    }
+
+    async fn folding_range(
+        &self,
+        params: FoldingRangeParams,
+    ) -> LspResult<Option<Vec<FoldingRange>>> {
+        let diff = self.get_diff(&params.text_document.uri).await;
+        Ok(diff.map(|diff| folding::folding_ranges(&diff)))
+    }
+
     async fn document_symbol(
         &self,
         params: DocumentSymbolParams,
@@ -886,6 +1372,8 @@ impl LanguageServer for DiffLsp {
             None => return Ok(None),
         };
 
+        let diff = checkout::keep_matching_lines(&diff, self.root(), |_| true);
+
         // Fetch backend symbols for every file in the diff we have a backend for.
         // A failing backend just leaves that file without children.
         let mut backend_symbols: HashMap<String, DocumentSymbolResponse> = HashMap::new();
@@ -893,10 +1381,10 @@ impl LanguageServer for DiffLsp {
             let Some(file_type) = SupportedFileType::from_filename(filename.clone()) else {
                 continue;
             };
-            let Some(backend) = self.get_backend(file_type).await else {
+            let Some(backend) = self.get_or_restart_backend(file_type).await else {
                 continue;
             };
-            let Some(uri) = uri_from_relative_filename(self.root.clone(), filename) else {
+            let Some(uri) = self.project_root.backend_uri(filename) else {
                 continue;
             };
             let mapped_params = DocumentSymbolParams {

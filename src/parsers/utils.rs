@@ -1,4 +1,4 @@
-use crate::parsers::{code_review::CodeReviewDiff, magit::MagitDiff};
+use crate::parsers::{code_review::CodeReviewDiff, git_diff::GitDiff, magit::MagitDiff};
 use crate::SupportedFileType;
 use chrono::{DateTime, Utc};
 use log::info;
@@ -144,6 +144,8 @@ pub enum DiffHeader {
     Push,
     Draft,
     State,
+    /// `<base> ... <head>` branch names of a code review.
+    Refs,
 }
 
 pub trait Parsable {
@@ -173,6 +175,34 @@ impl SourceLineNumber {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SectionKind {
+    File,
+    Hunk,
+}
+
+/// A file section or hunk of the diff buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffSection {
+    pub kind: SectionKind,
+    /// The file header or `@@` line.
+    pub start: InputLineNumber,
+    /// The last line that belongs to a hunk without being in `lines_map` (its
+    /// header, review comments, no-newline markers).  `start` for files.
+    pub end: InputLineNumber,
+}
+
+impl DiffSection {
+    pub fn new(kind: SectionKind, line_num: u32) -> Self {
+        let line = InputLineNumber::new(line_num);
+        DiffSection {
+            kind,
+            start: line,
+            end: line,
+        }
+    }
+}
+
 #[allow(dead_code)]
 #[derive(Default, Debug, Clone)]
 pub struct ParsedDiff {
@@ -180,11 +210,16 @@ pub struct ParsedDiff {
     pub filenames: Vec<String>, // relative path, i.e. /src/client.rs
     // maps the line of the actual source file (after teh diff was applied to FileName, DiffLine tuple)
     pub lines_map: HashMap<InputLineNumber, (String, DiffLine)>,
+    /// Line numbers in the old version of the file, for the removed and
+    /// unmodified lines in `lines_map`.
+    pub old_lines: HashMap<InputLineNumber, SourceLineNumber>,
     pub parsed_at: DateTime<Utc>, // used for debugging my server
     pub total_lines: usize,       // temp deubgger
     /// Columns before the source text on each diff line; see
     /// infer_marker_width.
     pub marker_width: u32,
+    /// File sections and hunks, in buffer order.
+    pub sections: Vec<DiffSection>,
 }
 
 impl ParsedDiff {
@@ -207,19 +242,41 @@ impl ParsedDiff {
 
 impl Parsable for ParsedDiff {
     fn parse(source: &str) -> Option<ParsedDiff> {
-        if source.contains("Type: code-review") || source.contains("Type: my-code-review") {
+        let buffer_type = buffer_type(source).unwrap_or_default();
+        if buffer_type.starts_with("code-review") || buffer_type.starts_with("my-code-review") {
             // Supports both old (code-review) and new (my-code-review / code-review-server) formats
             CodeReviewDiff::parse(source)
-        } else if source.contains("Type: magit-status") {
+        } else if buffer_type.starts_with("magit-status") {
             MagitDiff::parse(source)
         } else {
-            info!("Warning! Unable to determine buffer type to parse!");
-            None
+            let diff = GitDiff::parse(source);
+            if diff.is_none() {
+                info!("Warning! Unable to determine buffer type to parse!");
+            }
+            diff
         }
     }
 }
 
+/// The value of the `Type:` line in the header block that starts a diff
+/// buffer.  The block runs from the first `Key: value` line, which a title may
+/// precede, to a blank line or the first file; a `Type:` further down is
+/// content.
+pub(crate) fn buffer_type(source: &str) -> Option<&str> {
+    source
+        .lines()
+        .take_while(|line| !is_file_header(line) && !line.starts_with("@@"))
+        .skip_while(|line| !HEADER_LINE_RE.is_match(line))
+        .take_while(|line| !line.trim().is_empty())
+        .find_map(|line| line.strip_prefix("Type:"))
+        .map(str::trim)
+}
+
 pub fn is_file_header(line: &str) -> bool {
+    // git's `new file mode 100644` follows a `diff --git` line and names no file.
+    if line.starts_with("new file mode ") || line.starts_with("deleted file mode ") {
+        return false;
+    }
     // Handle variable whitespace - new code-review-server format uses more spaces
     line.starts_with("modified ")
         || line.starts_with("new file ")

@@ -3,9 +3,10 @@
 //!
 //! # Line numbers
 //!
-//! `ParsedDiff::lines_map` comes out of the parsers keyed by the 1-based line
-//! of the parsed text, and everything that reads it (requests, diagnostics,
-//! symbols, diff locations) uses a key as an LSP `position.line` unchanged.
+//! Every [`InputLineNumber`] in a [`ParsedDiff`] comes out of the parsers as
+//! the 1-based line of the parsed text, and everything that reads one
+//! (requests, diagnostics, symbols, folds, diff locations) uses it as an LSP
+//! `position.line` unchanged.
 //! So [`PositionsMode::apply`], run once on each parsed diff, is the only
 //! place that decides which lines go over the wire.
 
@@ -23,8 +24,8 @@ use tower_lsp::lsp_types::{
 
 use crate::parsers::code_review::CodeReviewDiff;
 use crate::parsers::magit::MagitDiff;
-use crate::parsers::utils::{is_file_header, InputLineNumber, Parsable, ParsedDiff};
-use crate::SupportedFileType;
+use crate::parsers::utils::{buffer_type, InputLineNumber, Parsable, ParsedDiff};
+use crate::project_root::ProjectRoot;
 
 /// Reads a string-valued `initializationOptions` key.  A value `parse` doesn't
 /// know is logged and treated as missing.
@@ -62,14 +63,18 @@ impl PositionsMode {
         .unwrap_or_default()
     }
 
-    /// Keys a freshly parsed diff (1-based) by the client's line numbers.
+    /// Turns the lines of a freshly parsed diff (1-based) into the client's.
     pub fn apply(self, mut diff: ParsedDiff) -> ParsedDiff {
         if self == PositionsMode::Lsp {
-            diff.lines_map = diff
-                .lines_map
-                .into_iter()
-                .map(|(line, mapped)| (InputLineNumber(line.0.saturating_sub(1)), mapped))
-                .collect();
+            let to_lsp = |line: InputLineNumber| InputLineNumber(line.0.saturating_sub(1));
+            let lines_map = diff.lines_map.into_iter();
+            diff.lines_map = lines_map.map(|(l, mapped)| (to_lsp(l), mapped)).collect();
+            let old_lines = diff.old_lines.into_iter();
+            diff.old_lines = old_lines.map(|(l, old)| (to_lsp(l), old)).collect();
+            for section in &mut diff.sections {
+                section.start = to_lsp(section.start);
+                section.end = to_lsp(section.end);
+            }
         }
         diff
     }
@@ -99,14 +104,6 @@ impl DiffType {
             DiffType::MagitStatus => MagitDiff::parse(source),
         }
     }
-}
-
-/// Whether `source` names its own type in the headers it starts with.
-fn has_type_header(source: &str) -> bool {
-    source
-        .lines()
-        .take_while(|line| !line.trim().is_empty() && !is_file_header(line))
-        .any(|line| line.starts_with("Type:"))
 }
 
 /// Settings fixed by `initialize`.
@@ -140,7 +137,7 @@ impl ClientContext {
         let diff_type = language_id
             .and_then(DiffType::from_name)
             .or(self.diff_type)
-            .filter(|_| !has_type_header(source));
+            .filter(|_| buffer_type(source).is_none());
         let diff = match diff_type {
             Some(diff_type) => diff_type.parse(source),
             None => ParsedDiff::parse(source),
@@ -162,19 +159,14 @@ impl ClientContext {
     }
 }
 
-/// What was known when the process started, before `initialize`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Where the startup settings (root, languages, fetch) came from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Startup {
-    /// The root and backends came from an init file the client named.
+    /// An init file the client named.
     #[default]
     Explicit,
-    /// The root came from the newest init file in the temp dir, which may be
-    /// another client's.  Nothing is started until `initialize` shows whether
-    /// this client is one that writes them.
-    Scanned {
-        langs: Vec<SupportedFileType>,
-        fetch_dir: String,
-    },
+    /// The newest init file in the temp dir, which may be another client's.
+    Scanned,
     /// No init file: the client provides everything.
     NoInitFile,
 }
@@ -182,45 +174,43 @@ pub enum Startup {
 impl Startup {
     /// Drops a scanned init file for clients using `"positions": "lsp"`: none
     /// of those write one without naming it.
-    pub fn for_client(self, positions: PositionsMode) -> Startup {
-        match self {
-            Startup::Scanned { .. } if positions == PositionsMode::Lsp => {
-                info!("Ignoring the init file found in the temp dir; using the client's root");
-                Startup::NoInitFile
-            }
-            other => other,
+    fn for_client(self, positions: PositionsMode) -> Startup {
+        if self == Startup::Scanned && positions == PositionsMode::Lsp {
+            info!("Ignoring the init file found in the temp dir; using the client's root");
+            return Startup::NoInitFile;
         }
+        self
     }
 }
 
-/// The project root, without a trailing slash: fixed at startup when it comes
-/// from an init file, or by `initialize` when it comes from the client.
-#[derive(Debug, Default)]
-pub struct ProjectRoot {
-    startup: String,
-    client: OnceLock<String>,
+/// The session's [`ProjectRoot`]: fixed at startup when it comes from an init
+/// file, or by `initialize` when it comes from the client.
+#[derive(Debug)]
+pub struct SessionRoot {
+    startup: ProjectRoot,
+    client: OnceLock<ProjectRoot>,
 }
 
-impl ProjectRoot {
-    pub fn new(startup: String) -> Self {
-        ProjectRoot {
-            startup,
+impl SessionRoot {
+    pub fn new(startup: &str) -> Self {
+        SessionRoot {
+            startup: ProjectRoot::new(startup),
             client: OnceLock::new(),
         }
     }
 
     /// Replaces the startup root.  Only the first call has an effect.
-    pub fn set_from_client(&self, root: String) {
-        if self.client.set(root).is_err() {
+    pub fn set_from_client(&self, root: &str) {
+        if self.client.set(ProjectRoot::new(root)).is_err() {
             warn!("The project root is already set");
         }
     }
 }
 
-impl Deref for ProjectRoot {
-    type Target = String;
+impl Deref for SessionRoot {
+    type Target = ProjectRoot;
 
-    fn deref(&self) -> &String {
+    fn deref(&self) -> &ProjectRoot {
         self.client.get().unwrap_or(&self.startup)
     }
 }
@@ -249,13 +239,13 @@ pub fn client_root(params: &InitializeParams) -> String {
 
 /// The documents the client has open, as it last sent them.
 #[derive(Debug, Default)]
-pub struct OpenDocuments {
+pub struct ClientDocuments {
     documents: Mutex<HashMap<Url, TextDocumentItem>>,
 }
 
-impl OpenDocuments {
+impl ClientDocuments {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Url, TextDocumentItem>> {
-        self.documents.lock().unwrap_or_else(|e| e.into_inner())
+        self.documents.lock().unwrap()
     }
 
     pub fn open(&self, document: &TextDocumentItem) {

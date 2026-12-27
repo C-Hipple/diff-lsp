@@ -1,0 +1,39 @@
+# Reviews each PR with Simple Reviewer (https://github.com/C-Hipple/simple-reviewer).
+# Add "Simple Reviewer" as a required status check to block merges on blocking findings.
+name: Simple Reviewer
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+# A new push cancels the review of the commit it replaces.
+concurrency:
+  group: simple-reviewer-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+# Comments are posted with the GitHub App's token, so the built-in token only needs to read.
+permissions:
+  contents: read
+
+jobs:
+  review:
+    name: Simple Reviewer
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # Post as the GitHub App ("<app-name>[bot]") instead of github-actions[bot].
+      - uses: actions/create-github-app-token@v2
+        id: app-token
+        with:
+          app-id: ${{ vars.REVIEWER_APP_ID }}
+          private-key: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
+      - uses: C-Hipple/simple-reviewer@main
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          # One of these two. `claude setup-token` prints an OAuth token for a Claude subscription.
+          claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          min-rating: 4
+          model: claude-opus-5-6
+          # Each review is billed separately; their results are joined into one summary and one check.
+          reviews: general, architecture, slop

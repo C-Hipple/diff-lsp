@@ -7,31 +7,20 @@
 //!
 //! Everything in this module is pure (no I/O, no backend) so it is easy to test.
 //!
-//! # Line number conventions
+//! # Position conventions
 //!
-//! * `ParsedDiff::lines_map` keys (`InputLineNumber`) are the 1-based line
-//!   numbers of the parsed diff text.
-//! * The server looks up `lines_map` using the editor's `position.line`
-//!   *directly* (see `DiffLsp::get_source_map`).  To stay consistent with that
-//!   (so that a location we return can be fed straight back into another
-//!   request and land on the same diff line), the LSP line we emit for an
-//!   `InputLineNumber(n)` is `n`.  This conversion lives in one place:
-//!   [`input_line_to_lsp_line`].
-//! * `DiffLine::source_line_number` is 1-based (from the hunk header), while
-//!   backend `Location`s are 0-based LSP positions.  So a backend line `l`
-//!   corresponds to source line `l + 1`.
+//! * Lines: see [`crate::line_index`].
 //! * Columns: each diff line starts with `ParsedDiff::marker_width` columns of
 //!   +/-/space marker (1 for git/magit, 2 for code-review-server's `"+ "`).
 //!   The forward mapping (`SourceMap::source_position`) subtracts it; the
 //!   reverse mapping adds it back, so the two round-trip.
 
-use std::collections::HashMap;
 use std::path::Path;
 
 use serde_json::Value;
 use tower_lsp::lsp_types::{GotoDefinitionResponse, Location, LocationLink, Position, Range, Url};
 
-use crate::parsers::utils::{InputLineNumber, LineType, ParsedDiff};
+pub use crate::line_index::input_line_to_lsp_line;
 
 /// How diff-buffer locations are returned alongside backend locations.
 ///
@@ -73,61 +62,13 @@ impl DiffLocationsMode {
     }
 }
 
-/// Convert an `InputLineNumber` to the LSP line the editor uses for it.
-/// See the module docs for why this is the identity.
-pub fn input_line_to_lsp_line(input: InputLineNumber) -> u32 {
-    input.0
-}
-
-/// Index of `(relative filename, 1-based source line) -> InputLineNumber` for
-/// lines that exist in the new version of the file (added/unmodified).
-#[derive(Debug, Clone, Default)]
-pub struct ReverseIndex {
-    map: HashMap<(String, u32), InputLineNumber>,
-    marker_width: u32,
-}
+/// The shared index, under the name this module's callers use.
+pub use crate::line_index::LineIndex as ReverseIndex;
 
 impl ReverseIndex {
-    pub fn from_diff(diff: &ParsedDiff) -> Self {
-        let mut map: HashMap<(String, u32), InputLineNumber> = HashMap::new();
-        // Iterate in input order so that if a (file, line) shows up more than
-        // once (e.g. a file in both the staged and unstaged sections of a magit
-        // buffer) the first occurrence wins, deterministically.
-        let mut keys: Vec<&InputLineNumber> = diff.lines_map.keys().collect();
-        keys.sort();
-        for input in keys {
-            let (filename, diff_line) = &diff.lines_map[input];
-            if !matches!(diff_line.line_type, LineType::Added | LineType::Unmodified) {
-                continue;
-            }
-            let src = diff_line.source_line_number.0;
-            map.entry((normalize_filename(filename), src))
-                .or_insert(*input);
-        }
-        ReverseIndex {
-            map,
-            marker_width: diff.marker_width,
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
-    }
-
-    /// Look up the diff line showing `source_line` (1-based) of `filename`.
-    pub fn lookup(&self, filename: &str, source_line: u32) -> Option<InputLineNumber> {
-        self.map
-            .get(&(normalize_filename(filename), source_line))
-            .copied()
-    }
-
     /// Map a 0-based backend position in `filename` to a diff-buffer position.
     pub fn map_position(&self, filename: &str, pos: Position) -> Option<Position> {
-        let input = self.lookup(filename, pos.line + 1)?;
+        let input = self.lookup(filename, pos.line.checked_add(1)?)?;
         Some(Position {
             line: input_line_to_lsp_line(input),
             character: pos.character + self.marker_width,
@@ -141,12 +82,6 @@ impl ReverseIndex {
         let end = self.map_position(filename, range.end).unwrap_or(start);
         Some(Range { start, end })
     }
-}
-
-fn normalize_filename(name: &str) -> String {
-    name.trim_start_matches("./")
-        .trim_start_matches('/')
-        .to_string()
 }
 
 /// Convert a backend `file://` URI to a path relative to `root`, matching the
@@ -198,7 +133,8 @@ impl DiffLocationMapper<'_> {
 
     /// Apply `mode` to a list of locations (used for references).
     pub fn map_locations(&self, locs: Vec<Location>, mode: DiffLocationsMode) -> Vec<Location> {
-        combine(locs, mode, |l| self.map_location(l))
+        let pairs = locs.into_iter().map(|l| (self.map_location(&l), Some(l)));
+        combine(pairs.collect(), mode)
     }
 
     pub fn map_links(
@@ -206,7 +142,8 @@ impl DiffLocationMapper<'_> {
         links: Vec<LocationLink>,
         mode: DiffLocationsMode,
     ) -> Vec<LocationLink> {
-        combine(links, mode, |l| self.map_link(l))
+        let pairs = links.into_iter().map(|l| (self.map_link(&l), Some(l)));
+        combine(pairs.collect(), mode)
     }
 
     /// Apply `mode` to a goto-(type-)definition response.  When nothing maps
@@ -236,39 +173,24 @@ impl DiffLocationMapper<'_> {
     }
 }
 
-/// Shared ordering/dedup logic for locations and location links.
-fn combine<T, F>(items: Vec<T>, mode: DiffLocationsMode, map: F) -> Vec<T>
-where
-    T: Clone + PartialEq,
-    F: Fn(&T) -> Option<T>,
-{
-    let mut out: Vec<T> = Vec::with_capacity(items.len() * 2);
-    let push = |out: &mut Vec<T>, item: T| {
-        if !out.contains(&item) {
-            out.push(item);
+/// Shared ordering/dedup logic for locations and location links.  Each result
+/// comes as its diff location and its source location, where it has them.
+pub(crate) fn combine<T: PartialEq>(
+    results: Vec<(Option<T>, Option<T>)>,
+    mode: DiffLocationsMode,
+) -> Vec<T> {
+    let picked: Vec<T> = match mode {
+        DiffLocationsMode::Off => results.into_iter().filter_map(|(_, s)| s).collect(),
+        DiffLocationsMode::Prefer => results.into_iter().filter_map(|(d, s)| d.or(s)).collect(),
+        DiffLocationsMode::Both => {
+            let (in_diff, in_source): (Vec<_>, Vec<_>) = results.into_iter().unzip();
+            in_diff.into_iter().chain(in_source).flatten().collect()
         }
     };
-    match mode {
-        DiffLocationsMode::Off => {
-            for item in items {
-                push(&mut out, item);
-            }
-        }
-        DiffLocationsMode::Prefer => {
-            for item in items {
-                let mapped = map(&item).unwrap_or(item);
-                push(&mut out, mapped);
-            }
-        }
-        DiffLocationsMode::Both => {
-            for item in &items {
-                if let Some(mapped) = map(item) {
-                    push(&mut out, mapped);
-                }
-            }
-            for item in items {
-                push(&mut out, item);
-            }
+    let mut out: Vec<T> = Vec::with_capacity(picked.len());
+    for item in picked {
+        if !out.contains(&item) {
+            out.push(item);
         }
     }
     out
@@ -277,7 +199,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parsers::utils::{DiffLine, Parsable, SourceLineNumber};
+    use crate::parsers::utils::{
+        DiffLine, InputLineNumber, LineType, Parsable, ParsedDiff, SourceLineNumber,
+    };
     use serde_json::json;
 
     const ROOT: &str = "/home/user/proj";
@@ -714,16 +638,20 @@ mod tests {
         assert_eq!(p, Position::new(43, 2));
 
         // Lines inside review comment boxes are never targets.
-        let idx_values: Vec<InputLineNumber> = idx.map.values().copied().collect();
+        let idx_values: Vec<u32> = idx
+            .files
+            .iter()
+            .flat_map(|f| f.visible.values().map(|line| line.input_line))
+            .collect();
         for n in 101..=110u32 {
-            assert!(!idx_values.contains(&InputLineNumber(n)));
+            assert!(!idx_values.contains(&n));
         }
         // Multiple files are indexed.
-        assert!(idx.map.keys().any(|(f, _)| f == "config.go"));
+        assert!(idx.files.iter().any(|f| f.filename == "config.go"));
         assert!(idx
-            .map
-            .keys()
-            .any(|(f, _)| f == "git_tools/github_notifications.go"));
+            .files
+            .iter()
+            .any(|f| f.filename == "git_tools/github_notifications.go"));
     }
 
     #[test]

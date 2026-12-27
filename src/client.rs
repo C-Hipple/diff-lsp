@@ -12,13 +12,14 @@
 use anyhow::{anyhow, Result};
 use expanduser::expanduser;
 use log::{debug, info, warn};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::canonicalize;
-use std::path::PathBuf;
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -28,9 +29,17 @@ use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
 };
 use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, oneshot, Mutex};
-use tower_lsp::lsp_types::request::{GotoTypeDefinitionParams, GotoTypeDefinitionResponse};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
+use tower_lsp::lsp_types::request::{
+    GotoImplementationParams, GotoImplementationResponse, GotoTypeDefinitionParams,
+    GotoTypeDefinitionResponse,
+};
 use tower_lsp::lsp_types::*;
+
+use crate::backend_config::{configuration_result, split_args};
+use crate::backend_events::EditorSupport;
+use crate::documents::{read_source, DocumentEvent, OpenDocuments};
+use crate::SupportedFileType;
 
 const HEADER_CONTENT_LENGTH: &str = "content-length";
 const HEADER_CONTENT_TYPE: &str = "content-type";
@@ -39,6 +48,43 @@ const HEADER_CONTENT_TYPE: &str = "content-type";
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// `initialize` can be slow for large projects / heavyweight servers.
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a backend gets to answer `shutdown`, and then to exit, before it's killed.
+const SHUTDOWN_STEP_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// LSP's `ContentModified`: the backend's state changed while it computed the
+/// answer, e.g. because it is still loading the project.
+const CONTENT_MODIFIED: i64 = -32801;
+/// Waits before each retry of a request that failed with [`CONTENT_MODIFIED`].
+const RETRY_DELAYS: [Duration; 5] = [
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(800),
+    Duration::from_millis(1600),
+];
+
+/// An error response from a backend. Returned inside `anyhow::Error`; use
+/// `downcast_ref` to get at the code.
+#[derive(Debug, Clone)]
+pub struct ResponseError {
+    pub backend: String,
+    pub method: String,
+    pub code: i64,
+    /// The JSON-RPC error object.
+    pub error: Value,
+}
+
+impl std::fmt::Display for ResponseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "[{}] {} failed: {}",
+            self.backend, self.method, self.error
+        )
+    }
+}
+
+impl std::error::Error for ResponseError {}
 
 type BoxedWriter = Box<dyn AsyncWrite + Send + Unpin>;
 type PendingMap = HashMap<i64, oneshot::Sender<Value>>;
@@ -50,6 +96,10 @@ struct Shared {
     pending: StdMutex<PendingMap>,
     next_id: AtomicI64,
     notification_tx: StdMutex<Option<mpsc::UnboundedSender<Value>>>,
+    /// What `workspace/configuration` requests are answered from.
+    settings: OnceLock<Value>,
+    /// True once the connection is gone. Only set while holding `pending`.
+    exited: watch::Sender<bool>,
 }
 
 impl Shared {
@@ -57,9 +107,15 @@ impl Shared {
         let body = serde_json::to_string(value)?;
         let msg = format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
         let mut writer = self.writer.lock().await;
-        writer.write_all(msg.as_bytes()).await?;
-        writer.flush().await?;
-        Ok(())
+        let written = async {
+            writer.write_all(msg.as_bytes()).await?;
+            writer.flush().await
+        }
+        .await;
+        if written.is_err() {
+            self.mark_exited();
+        }
+        Ok(written?)
     }
 
     fn take_pending(&self, id: i64) -> Option<oneshot::Sender<Value>> {
@@ -90,7 +146,8 @@ impl Shared {
             }
             // Server -> client request; must be answered or some servers stall.
             (Some(method), Some(id)) => {
-                let reply = reply_to_server_request(&method, msg.get("params"), id);
+                let reply =
+                    reply_to_server_request(&method, msg.get("params"), id, self.settings.get());
                 debug!("[{}] answering server request {}", self.name, method);
                 if let Err(e) = self.write_value(&reply).await {
                     warn!("[{}] failed to answer {}: {}", self.name, method, e);
@@ -108,22 +165,25 @@ impl Shared {
         }
     }
 
-    /// Fail every outstanding request (dropping the senders wakes the waiters).
-    fn fail_all_pending(&self) {
-        self.pending.lock().unwrap().clear();
+    /// Fail every outstanding request (dropping the senders wakes the waiters)
+    /// and refuse new ones.
+    fn mark_exited(&self) {
+        let mut pending = self.pending.lock().unwrap();
+        pending.clear();
+        self.exited.send_replace(true);
     }
 }
 
 /// Build the response to a request the backend sent to us.
-pub fn reply_to_server_request(method: &str, params: Option<&Value>, id: Value) -> Value {
+pub fn reply_to_server_request(
+    method: &str,
+    params: Option<&Value>,
+    id: Value,
+    settings: Option<&Value>,
+) -> Value {
     match method {
         "workspace/configuration" => {
-            let n = params
-                .and_then(|p| p.get("items"))
-                .and_then(Value::as_array)
-                .map(|a| a.len())
-                .unwrap_or(0);
-            json!({"jsonrpc": "2.0", "id": id, "result": vec![Value::Null; n]})
+            json!({"jsonrpc": "2.0", "id": id, "result": configuration_result(settings, params)})
         }
         // Everything else (workDoneProgress/create, register/unregisterCapability,
         // showMessageRequest, the */refresh requests, ...) gets a null result:
@@ -153,16 +213,22 @@ async fn reader_loop<R: AsyncBufRead + Unpin>(shared: Arc<Shared>, mut reader: R
             }
         }
     }
-    shared.fail_all_pending();
+    shared.mark_exited();
+    // Closing the channel tells the receiver that this backend is gone.
+    shared.notification_tx.lock().unwrap().take();
 }
 
 pub struct ClientForBackendServer {
     pub lsp_command: String,
     path: Option<PathBuf>,
     process_id: Option<u32>,
+    initialization_options: Option<Value>,
     shared: Arc<Shared>,
+    started: Instant,
+    /// The source files open in this process.
+    documents: Mutex<OpenDocuments>,
     // Held so the child is killed when the client is dropped.
-    _child: Option<Child>,
+    child: Mutex<Option<Child>>,
 }
 
 impl std::fmt::Debug for ClientForBackendServer {
@@ -175,27 +241,49 @@ impl std::fmt::Debug for ClientForBackendServer {
     }
 }
 
-fn start_server(command: &str, args: Option<String>, dir: &str) -> Result<Child> {
-    let mut process = Command::new(command);
-    if let Some(args_val) = args {
-        process.args(args_val.split_whitespace());
-    }
-    let expanded_dir = expanduser(dir)?;
+/// Errors read as a [`crate::server::BackendFailure`] reason ("<command> not found").
+fn start_server(command: &str, args: &[String], root: &Path) -> Result<Child> {
+    let mut process = Command::new(expanduser(command).unwrap_or_else(|_| PathBuf::from(command)));
+    process.args(args);
     process
-        .current_dir(canonicalize(expanded_dir)?)
+        .current_dir(root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|e| anyhow!("Failed to spawn local LSP server {}: {}", command, e))
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => anyhow!("not found"),
+            _ => anyhow!("could not be started: {}", e),
+        })
+}
+
+fn root_dir(dir: &str) -> Result<PathBuf> {
+    let path = expanduser(dir)
+        .and_then(canonicalize)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                anyhow!("not started: root folder {} does not exist", dir)
+            }
+            _ => anyhow!("not started: can't use root folder {}: {}", dir, e),
+        })?;
+    if !path.is_dir() {
+        return Err(anyhow!("not started: root {} is not a folder", dir));
+    }
+    Ok(path)
 }
 
 impl ClientForBackendServer {
+    /// [`spawn`](Self::spawn) with the arguments in one whitespace-separated string.
+    pub fn new(command: String, args: Option<String>, directory: &str) -> Result<Self> {
+        Self::spawn(command, &split_args(args), directory)
+    }
+
     /// Spawn the backend process and start its reader/stderr tasks.
     /// Must be called from within a tokio runtime.
-    pub fn new(command: String, args: Option<String>, directory: &str) -> Result<Self> {
-        let mut child = start_server(&command, args, directory)?;
+    pub fn spawn(command: String, args: &[String], directory: &str) -> Result<Self> {
+        let root = root_dir(directory)?;
+        let mut child = start_server(&command, args, &root)?;
         let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
         if let Some(stderr) = child.stderr.take() {
@@ -209,8 +297,8 @@ impl ClientForBackendServer {
         }
         let mut client = Self::from_streams(command, stdout, stdin);
         client.process_id = child.id();
-        client.path = Some(canonicalize(expanduser(directory)?)?);
-        client._child = Some(child);
+        client.path = Some(root);
+        client.child = Mutex::new(Some(child));
         Ok(client)
     }
 
@@ -226,15 +314,34 @@ impl ClientForBackendServer {
             pending: StdMutex::new(HashMap::new()),
             next_id: AtomicI64::new(1),
             notification_tx: StdMutex::new(None),
+            settings: OnceLock::new(),
+            exited: watch::Sender::new(false),
         });
         tokio::spawn(reader_loop(shared.clone(), BufReader::new(reader)));
         ClientForBackendServer {
             lsp_command: name,
             path: None,
             process_id: None,
+            initialization_options: None,
             shared,
-            _child: None,
+            started: Instant::now(),
+            child: Mutex::new(None),
+            documents: Mutex::new(OpenDocuments::default()),
         }
+    }
+
+    /// Sets the `initializationOptions` and settings for this backend.  Call it
+    /// before `initialize`.
+    pub fn with_configuration(
+        mut self,
+        initialization_options: Option<Value>,
+        settings: Option<Value>,
+    ) -> Self {
+        self.initialization_options = initialization_options;
+        if let Some(settings) = settings {
+            let _ = self.shared.settings.set(settings);
+        }
+        self
     }
 
     /// Hook point: every notification from the backend (e.g. publishDiagnostics)
@@ -248,8 +355,49 @@ impl ClientForBackendServer {
         self.shared.pending.lock().unwrap().len()
     }
 
-    #[allow(deprecated)] // root_path is deprecated but some servers still want it
+    /// True once the backend closed its output or no longer reads its input.
+    pub fn has_exited(&self) -> bool {
+        *self.shared.exited.borrow()
+    }
+
+    /// Becomes true when the backend exits. Doesn't keep the backend alive.
+    pub fn exit_watch(&self) -> watch::Receiver<bool> {
+        self.shared.exited.subscribe()
+    }
+
+    pub fn uptime(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    /// Sends `shutdown` and `exit`, and kills the process if it doesn't
+    /// comply in time.
+    pub async fn shutdown(&self) {
+        let _ = tokio::time::timeout(SHUTDOWN_STEP_TIMEOUT, self.request("shutdown", Value::Null))
+            .await;
+        let mut child = self.child.lock().await.take();
+        let stopped = tokio::time::timeout(SHUTDOWN_STEP_TIMEOUT, async {
+            let _ = self.notify("exit", Value::Null).await;
+            if let Some(child) = child.as_mut() {
+                let _ = child.wait().await;
+            }
+        })
+        .await;
+        match (stopped, child) {
+            (Err(_), Some(mut child)) => {
+                warn!("[{}] did not exit in time, killing it", self.lsp_command);
+                let _ = child.kill().await;
+            }
+            _ => info!("[{}] stopped", self.lsp_command),
+        }
+    }
+
     pub async fn initialize(&self) -> Result<InitializeResult> {
+        self.initialize_for(&EditorSupport::default()).await
+    }
+
+    /// `initialize`, declaring only what the editor can handle.
+    #[allow(deprecated)] // root_path is deprecated but some servers still want it
+    pub async fn initialize_for(&self, editor: &EditorSupport) -> Result<InitializeResult> {
         debug!("initialize path: {:?}", self.path);
         let root_path = self
             .path
@@ -270,19 +418,31 @@ impl ClientForBackendServer {
             process_id: Some(std::process::id()),
             root_path,
             root_uri,
-            initialization_options: None,
+            initialization_options: self.initialization_options.clone(),
             capabilities: ClientCapabilities {
-                workspace: None,
+                workspace: Some(WorkspaceClientCapabilities {
+                    symbol: Some(WorkspaceSymbolClientCapabilities::default()),
+                    // Only offered when there's something to answer with.
+                    configuration: self.shared.settings.get().map(|_| true),
+                    did_change_configuration: self
+                        .shared
+                        .settings
+                        .get()
+                        .map(|_| Default::default()),
+                    ..Default::default()
+                }),
                 text_document: Some(TextDocumentClientCapabilities {
-                    hover: Some(HoverClientCapabilities::default()),
+                    hover: Some(editor.hover_capabilities()),
                     references: None,
+                    implementation: Some(GotoCapability::default()),
+                    call_hierarchy: Some(CallHierarchyClientCapabilities::default()),
                     document_symbol: Some(DocumentSymbolClientCapabilities {
                         hierarchical_document_symbol_support: Some(true),
                         ..Default::default()
                     }),
                     ..Default::default()
                 }),
-                window: None,
+                window: editor.window_capabilities(),
                 general: None,
                 experimental: None,
             },
@@ -304,12 +464,36 @@ impl ClientForBackendServer {
         if let Err(e) = self.notify("initialized", InitializedParams {}).await {
             warn!("[{}] failed to send initialized: {}", self.lsp_command, e);
         }
+        // Some servers (pylsp, typescript-language-server) only take settings
+        // from this; others ask for them with workspace/configuration.
+        if let Some(settings) = self.shared.settings.get() {
+            let params = json!({ "settings": settings });
+            if let Err(e) = self
+                .notify("workspace/didChangeConfiguration", params)
+                .await
+            {
+                warn!("[{}] failed to send settings: {}", self.lsp_command, e);
+            }
+        }
     }
 
     /// Send a request and wait (up to [`REQUEST_TIMEOUT`]) for its result.
+    /// Retries a few times while the backend answers `ContentModified`.
     pub async fn request<P: Serialize>(&self, method: &str, params: P) -> Result<Value> {
-        self.request_with_timeout(method, params, REQUEST_TIMEOUT)
-            .await
+        let params = serde_json::to_value(params)?;
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        for delay in RETRY_DELAYS {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.request_with_timeout(method, &params, remaining).await {
+                Err(e) if is_content_modified(&e) => {
+                    info!("{}; retrying in {:?}", e, delay);
+                    tokio::time::sleep(delay).await;
+                }
+                res => return res,
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        self.request_with_timeout(method, &params, remaining).await
     }
 
     pub async fn request_with_timeout<P: Serialize>(
@@ -320,14 +504,15 @@ impl ClientForBackendServer {
     ) -> Result<Value> {
         let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.shared.pending.lock().unwrap().insert(id, tx);
-
-        let msg = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": serde_json::to_value(params)?,
-        });
+        let mut msg = message(method, params)?;
+        msg["id"] = json!(id);
+        {
+            let mut pending = self.shared.pending.lock().unwrap();
+            if self.has_exited() {
+                return Err(anyhow!("[{}] backend exited", self.lsp_command));
+            }
+            pending.insert(id, tx);
+        }
         if let Err(e) = self.shared.write_value(&msg).await {
             self.shared.take_pending(id);
             return Err(e);
@@ -349,7 +534,13 @@ impl ClientForBackendServer {
         };
 
         if let Some(err) = resp.get("error") {
-            return Err(anyhow!("[{}] {} failed: {}", self.lsp_command, method, err));
+            return Err(ResponseError {
+                backend: self.lsp_command.clone(),
+                method: method.to_string(),
+                code: err.get("code").and_then(Value::as_i64).unwrap_or(0),
+                error: err.clone(),
+            }
+            .into());
         }
         Ok(resp.get("result").cloned().unwrap_or(Value::Null))
     }
@@ -360,18 +551,54 @@ impl ClientForBackendServer {
             "Sending notification {} to backend {}",
             method, self.lsp_command
         );
-        let msg = json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": serde_json::to_value(params)?,
-        });
-        self.shared.write_value(&msg).await
+        self.shared.write_value(&message(method, params)?).await
     }
 
-    pub async fn did_open(&self, params: &DidOpenTextDocumentParams) {
-        if let Err(e) = self.notify("textDocument/didOpen", params).await {
-            warn!("[{}] failed to send didOpen: {}", self.lsp_command, e);
+    async fn notify_document_event(&self, event: &DocumentEvent) -> Result<()> {
+        match event {
+            DocumentEvent::Open(p) => self.notify("textDocument/didOpen", p).await,
+            DocumentEvent::Change(p) => self.notify("textDocument/didChange", p).await,
+            DocumentEvent::Save(p) => self.notify("textDocument/didSave", p).await,
+            DocumentEvent::Close(p) => self.notify("textDocument/didClose", p).await,
         }
+    }
+
+    /// Opens, updates and closes source files in the backend so that it has
+    /// exactly the `wanted` ones open, with their current text on disk.
+    ///
+    /// Concurrent calls run one at a time, and `wanted` is only evaluated when
+    /// its turn comes, so the last one always acts on the latest state.
+    pub async fn sync_documents(
+        &self,
+        file_type: SupportedFileType,
+        wanted: impl Future<Output = Vec<Url>>,
+    ) {
+        let mut documents = self.documents.lock().await;
+        let events = documents.reconcile(file_type, &wanted.await, read_source);
+        if let Err(e) = self.notify_document_events(events).await {
+            warn!("[{}] failed to update open files: {}", self.lsp_command, e);
+        }
+    }
+
+    /// Like [`Self::sync_documents`], with `texts` as the open files instead of
+    /// what's on disk.  Nothing was saved, so no `didSave` is sent.
+    pub async fn sync_texts(
+        &self,
+        file_type: SupportedFileType,
+        texts: &BTreeMap<Url, String>,
+    ) -> Result<()> {
+        let mut documents = self.documents.lock().await;
+        let wanted: Vec<Url> = texts.keys().cloned().collect();
+        let mut events = documents.reconcile(file_type, &wanted, |uri| texts.get(uri).cloned());
+        events.retain(|event| !matches!(event, DocumentEvent::Save(_)));
+        self.notify_document_events(events).await
+    }
+
+    async fn notify_document_events(&self, events: Vec<DocumentEvent>) -> Result<()> {
+        for event in &events {
+            self.notify_document_event(event).await?;
+        }
+        Ok(())
     }
 
     /// Request + deserialize; a null or unparseable result becomes `Ok(None)`.
@@ -429,6 +656,50 @@ impl ClientForBackendServer {
             .await
     }
 
+    pub async fn goto_implementation(
+        &self,
+        params: &GotoImplementationParams,
+    ) -> Result<Option<GotoImplementationResponse>> {
+        debug!("Doing goto implementation with the params: {:?}", params);
+        self.typed_request("textDocument/implementation", params)
+            .await
+    }
+
+    pub async fn prepare_call_hierarchy(
+        &self,
+        params: &CallHierarchyPrepareParams,
+    ) -> Result<Option<Vec<CallHierarchyItem>>> {
+        debug!("Doing prepare call hierarchy with the params: {:?}", params);
+        self.typed_request("textDocument/prepareCallHierarchy", params)
+            .await
+    }
+
+    pub async fn incoming_calls(
+        &self,
+        params: &CallHierarchyIncomingCallsParams,
+    ) -> Result<Option<Vec<CallHierarchyIncomingCall>>> {
+        debug!("Doing incoming calls with the params: {:?}", params);
+        self.typed_request("callHierarchy/incomingCalls", params)
+            .await
+    }
+
+    pub async fn outgoing_calls(
+        &self,
+        params: &CallHierarchyOutgoingCallsParams,
+    ) -> Result<Option<Vec<CallHierarchyOutgoingCall>>> {
+        debug!("Doing outgoing calls with the params: {:?}", params);
+        self.typed_request("callHierarchy/outgoingCalls", params)
+            .await
+    }
+
+    pub async fn workspace_symbol(
+        &self,
+        params: &WorkspaceSymbolParams,
+    ) -> Result<Option<Vec<SymbolInformation>>> {
+        debug!("Doing workspace symbol with the params: {:?}", params);
+        self.typed_request("workspace/symbol", params).await
+    }
+
     /// Messages are now read continuously by the reader task; this just reports state.
     pub fn check_messages(&self) {
         info!(
@@ -437,6 +708,23 @@ impl ClientForBackendServer {
             self.pending_requests()
         );
     }
+}
+
+/// A JSON-RPC message without an id. Null `params` are left out, as the spec
+/// requires for methods that take none.
+fn message<P: Serialize>(method: &str, params: P) -> Result<Value> {
+    let mut msg = json!({ "jsonrpc": "2.0", "method": method });
+    let params = serde_json::to_value(params)?;
+    if !params.is_null() {
+        msg["params"] = params;
+    }
+    Ok(msg)
+}
+
+fn is_content_modified(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<ResponseError>()
+        .is_some_and(|e| e.code == CONTENT_MODIFIED)
 }
 
 pub enum LspHeader {
@@ -551,14 +839,15 @@ mod tests {
             "workspace/configuration",
             Some(&json!({"items": [{"section": "a"}, {"section": "b"}]})),
             json!(7),
+            None,
         );
         assert_eq!(
             r,
             json!({"jsonrpc": "2.0", "id": 7, "result": [null, null]})
         );
-        let r = reply_to_server_request("client/registerCapability", None, json!("s"));
+        let r = reply_to_server_request("client/registerCapability", None, json!("s"), None);
         assert_eq!(r, json!({"jsonrpc": "2.0", "id": "s", "result": null}));
-        let r = reply_to_server_request("made/up", None, json!(1));
+        let r = reply_to_server_request("made/up", None, json!(1), None);
         assert_eq!(r, json!({"jsonrpc": "2.0", "id": 1, "result": null}));
     }
 

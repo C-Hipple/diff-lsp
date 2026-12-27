@@ -11,6 +11,7 @@ use std::str::FromStr;
 
 use log::{trace, warn};
 
+use crate::parsers::file_header::file_header_filename;
 use crate::parsers::utils::*;
 
 /// Describes the format-specific parts of a diff buffer.
@@ -27,36 +28,17 @@ pub(crate) struct WalkedDiff {
     pub headers: HashMap<DiffHeader, String>,
     pub filenames: Vec<String>,
     pub lines_map: HashMap<InputLineNumber, (String, DiffLine)>,
+    pub old_lines: HashMap<InputLineNumber, SourceLineNumber>,
     pub total_lines: usize,
+    pub sections: Vec<DiffSection>,
 }
 
-/// The relative filename named by a file-section header (`modified   x`,
-/// `new file   x`, `deleted   x`, `renamed   x`, `diff --git a/x b/x`), or
-/// `None` if `line` isn't one.  A header with no filename (`modified`) yields
-/// `""`.
-///
-/// Hunks are read against the new version of a file, so a rename is named by
-/// its new path.  Magit writes `renamed    old -> new`, code-review-server
-/// `renamed      new`.
-pub(crate) fn file_header_filename(line: &str) -> Option<&str> {
-    if !is_file_header(line) {
-        return None;
-    }
-    if let Some(renamed) = line.strip_prefix("renamed ") {
-        let new_name = renamed.rsplit_once(" -> ").map_or(renamed, |(_, new)| new);
-        return Some(new_name.trim());
-    }
-    let Some(last) = line.split_whitespace().last() else {
-        return Some("");
-    };
-    if line.starts_with("diff --git") {
-        Some(
-            last.strip_prefix("b/")
-                .or_else(|| last.strip_prefix("a/"))
-                .unwrap_or(last),
-        )
-    } else {
-        Some(last)
+impl WalkedDiff {
+    /// Counts an unmapped line as part of the current hunk.
+    fn extend_section(&mut self, line_num: u32) {
+        if let Some(section) = self.sections.last_mut() {
+            section.end = InputLineNumber::new(line_num);
+        }
     }
 }
 
@@ -104,10 +86,11 @@ pub(crate) fn walk_hunks(source: &str, flavor: &DiffFlavor) -> WalkedDiff {
     let mut diff = WalkedDiff::default();
 
     let mut found_headers = false;
-    let mut current_filename = "";
+    let mut current_filename = String::new();
     let mut building_hunk = false;
     let mut hunk_start: u32 = 0; // first source line of the current hunk
     let mut at_source_line: u32 = 0; // offset into the current hunk
+    let mut old_source_line: u32 = 0; // of the next removed/unmodified line
     let mut old_lines_left: u32 = 0; // of the lengths in the hunk's header
     let mut new_lines_left: u32 = 0;
     let mut in_review = false;
@@ -133,7 +116,9 @@ pub(crate) fn walk_hunks(source: &str, flavor: &DiffFlavor) -> WalkedDiff {
         if let Some(filename) = file_header_filename(line) {
             current_filename = filename;
             trace!("Current filename when parsing: {:?}", current_filename);
-            diff.filenames.push(current_filename.to_string());
+            diff.filenames.push(current_filename.clone());
+            diff.sections
+                .push(DiffSection::new(SectionKind::File, line_num));
             building_hunk = false;
             continue;
         }
@@ -141,12 +126,15 @@ pub(crate) fn walk_hunks(source: &str, flavor: &DiffFlavor) -> WalkedDiff {
         if line.starts_with("@@") {
             trace!("({:?}) Parsing Header `{}`", line_num, line);
             match parse_header(line) {
-                Some((_, old_lines, new_start, new_lines)) => {
+                Some((old_start, old_lines, new_start, new_lines)) => {
                     building_hunk = true;
+                    old_source_line = old_start;
                     old_lines_left = old_lines;
                     new_lines_left = new_lines;
                     hunk_start = new_start;
                     at_source_line = 0;
+                    diff.sections
+                        .push(DiffSection::new(SectionKind::Hunk, line_num));
                 }
                 None => {
                     // Don't map the following lines against a stale hunk.
@@ -165,10 +153,14 @@ pub(crate) fn walk_hunks(source: &str, flavor: &DiffFlavor) -> WalkedDiff {
             if building_hunk && is_review_comment_start(line) {
                 trace!("({:?}) Review Start: {}", line_num, line);
                 in_review = true;
+                diff.extend_section(line_num);
                 continue;
             }
 
             if in_review {
+                if !line.is_empty() {
+                    diff.extend_section(line_num);
+                }
                 if is_review_comment_end(line) {
                     trace!("({:?}) Review End: {}", line_num, line);
                     in_review = false;
@@ -182,6 +174,7 @@ pub(crate) fn walk_hunks(source: &str, flavor: &DiffFlavor) -> WalkedDiff {
 
         if building_hunk {
             if is_no_newline_marker(line) {
+                diff.extend_section(line_num);
                 continue;
             }
             let line_type = LineType::from_line(line);
@@ -197,6 +190,11 @@ pub(crate) fn walk_hunks(source: &str, flavor: &DiffFlavor) -> WalkedDiff {
             }
             if matches!(line_type, LineType::Removed | LineType::Unmodified) {
                 old_lines_left = old_lines_left.saturating_sub(1);
+                diff.old_lines.insert(
+                    InputLineNumber::new(line_num),
+                    SourceLineNumber(old_source_line),
+                );
+                old_source_line = old_source_line.saturating_add(1);
             }
             let source_line_number = SourceLineNumber(hunk_start.saturating_add(at_source_line));
             trace!(
@@ -208,7 +206,7 @@ pub(crate) fn walk_hunks(source: &str, flavor: &DiffFlavor) -> WalkedDiff {
             diff.lines_map.insert(
                 InputLineNumber::new(line_num),
                 (
-                    current_filename.to_string(),
+                    current_filename.clone(),
                     DiffLine {
                         line_type,
                         line: line.to_string(),

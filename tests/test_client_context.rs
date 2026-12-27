@@ -5,10 +5,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use diff_lsp::client::ClientForBackendServer;
+use diff_lsp::client::{read_message, ClientForBackendServer};
 use diff_lsp::client_context::{client_root, ClientContext, PositionsMode, Startup};
 use diff_lsp::diagnostics::{map_diagnostics_for_diff, DiagnosticsMode, DiagnosticsStore};
-use diff_lsp::parsers::utils::InputLineNumber;
+use diff_lsp::folding::folding_ranges;
+use diff_lsp::parsers::utils::{is_file_header, InputLineNumber};
 use diff_lsp::server::DiffLsp;
 use diff_lsp::symbols::build_diff_symbols;
 use diff_lsp::SupportedFileType;
@@ -46,13 +47,6 @@ fn context(options: Value, startup: Startup) -> (ClientContext, Startup) {
         &init_params(json!({ "initializationOptions": options })),
         startup,
     )
-}
-
-fn scanned() -> Startup {
-    Startup::Scanned {
-        langs: vec![],
-        fetch_dir: "/nonexistent/stale".to_string(),
-    }
 }
 
 /// A gopls stand-in: hover echoes the position it was asked about, and
@@ -187,11 +181,11 @@ fn positions_default_to_legacy() {
 
 #[test]
 fn a_scanned_init_file_is_only_for_clients_with_legacy_positions() {
-    let (ctx, startup) = context(json!({"diffLocations": "off"}), scanned());
-    assert_eq!(startup, scanned());
+    let (ctx, startup) = context(json!({"diffLocations": "off"}), Startup::Scanned);
+    assert_eq!(startup, Startup::Scanned);
     assert!(!ctx.client_text);
 
-    let (ctx, startup) = context(json!({"positions": "lsp"}), scanned());
+    let (ctx, startup) = context(json!({"positions": "lsp"}), Startup::Scanned);
     assert_eq!(startup, Startup::NoInitFile);
     assert!(ctx.client_text);
 }
@@ -280,6 +274,14 @@ fn lsp_positions_are_zero_based_lines_of_the_text() {
         );
         assert!(!lsp.lines_map.is_empty());
         assert_eq!(legacy.lines_map.len(), lsp.lines_map.len());
+        assert_eq!(legacy.old_lines.len(), lsp.old_lines.len());
+        for (line, old) in &lsp.old_lines {
+            assert_eq!(legacy.old_lines[&InputLineNumber(line.0 + 1)], *old);
+        }
+        assert_eq!(legacy.sections.len(), lsp.sections.len());
+        for (l, z) in legacy.sections.iter().zip(&lsp.sections) {
+            assert_eq!((l.start.0, l.end.0), (z.start.0 + 1, z.end.0 + 1));
+        }
         for (line, mapped) in &lsp.lines_map {
             assert_eq!(lines[line.0 as usize], mapped.1.line);
             assert_eq!(
@@ -291,7 +293,7 @@ fn lsp_positions_are_zero_based_lines_of_the_text() {
 }
 
 #[test]
-fn lsp_positions_apply_to_diagnostics_and_symbols() {
+fn lsp_positions_apply_to_diagnostics_symbols_and_folds() {
     let options = json!({"positions": "lsp", "diffType": "code-review"});
     let (ctx, _) = context(options, Startup::NoInitFile);
     let text = diff_text();
@@ -318,6 +320,12 @@ fn lsp_positions_apply_to_diagnostics_and_symbols() {
     let last = text.lines().count() as u32 - 1;
     assert_eq!(symbols[0].range.start.line, 6);
     assert_eq!(symbols[0].range.end.line, last);
+
+    let folds = folding_ranges(&diff);
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(is_file_header(lines[folds[0].start_line as usize]));
+    assert!(lines[folds[1].start_line as usize].starts_with("@@"));
+    assert_eq!(folds[0].end_line, last);
 }
 
 // --- server ---
@@ -395,7 +403,7 @@ async fn init_file_client_keeps_the_file_and_its_line_numbers() {
     // As both existing clients do: the init file has headers the buffer
     // doesn't, positions are 1-based lines of the init file, and the rootUri
     // isn't the project (the bun client sends "/").
-    for startup in [Startup::Explicit, scanned()] {
+    for startup in [Startup::Explicit, Startup::Scanned] {
         let service = service(ROOT, startup, ROOT);
         let server = service.inner();
         let result = server
@@ -424,4 +432,94 @@ async fn init_file_client_keeps_the_file_and_its_line_numbers() {
         let locations = definition(server, &uri, line, MUL_COLUMN).await;
         assert_eq!(locations[0].range.start.line, 15);
     }
+}
+
+/// Reads messages from a real diff-lsp until the reply to request `id`.
+async fn reply(read: &mut BufReader<tokio::process::ChildStdout>, id: u64) -> Value {
+    loop {
+        let body = read_message(read).await.unwrap().unwrap();
+        let msg: Value = serde_json::from_str(&body).unwrap();
+        if msg["id"] == id && msg.get("method").is_none() {
+            return msg["result"].clone();
+        }
+    }
+}
+
+#[tokio::test]
+async fn binary_ignores_a_stale_init_file_and_runs_without_one() {
+    let dir = std::env::temp_dir().join(format!("diff-lsp-context-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let missing = dir.join("no-such-init-file");
+    for stale in [false, true] {
+        let tmp = dir.join(format!("tmp-{stale}"));
+        fs::create_dir_all(&tmp).unwrap();
+        if stale {
+            fs::write(
+                tmp.join("diff_lsp_old"),
+                "Root: /nonexistent/stale\nWorktree: /nonexistent/wt\nmodified  a.go\n",
+            )
+            .unwrap();
+        }
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_diff-lsp"))
+            .env("HOME", &tmp)
+            .env("TMPDIR", &tmp)
+            .env_remove("DIFF_LSP_INIT_FILE")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut write = child.stdin.take().unwrap();
+        let mut read = BufReader::new(child.stdout.take().unwrap());
+        let uri = "untitled:Review-1";
+        let initialize = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "capabilities": {},
+            "rootUri": Url::from_file_path(&dir).unwrap(),
+            "initializationOptions": {
+                "positions": "lsp",
+                "fetchOnStartup": false,
+                "backends": {"go": {"command": missing}},
+            },
+        }});
+        write
+            .write_all(framed(&initialize).as_bytes())
+            .await
+            .unwrap();
+        let result = reply(&mut read, 1).await;
+        assert_eq!(result["capabilities"]["textDocumentSync"]["change"], 1);
+        for message in [
+            json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
+            json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument":
+                {"uri": uri, "languageId": "code-review", "version": 1, "text": diff_text()}}}),
+        ] {
+            write.write_all(framed(&message).as_bytes()).await.unwrap();
+        }
+        let folds = json!({"jsonrpc": "2.0", "id": 2, "method": "textDocument/foldingRange",
+            "params": {"textDocument": {"uri": uri}}});
+        // Handlers run concurrently, so the document may not be parsed yet.
+        let mut folded = Value::Null;
+        for _ in 0..100 {
+            write.write_all(framed(&folds).as_bytes()).await.unwrap();
+            folded = reply(&mut read, 2).await;
+            if !folded.is_null() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let start = folded[0]["startLine"].as_u64().unwrap() as usize;
+        assert!(is_file_header(diff_text().lines().nth(start).unwrap()));
+        child.kill().await.unwrap();
+
+        let log = fs::read_to_string(tmp.join(".diff-lsp.log")).unwrap();
+        assert!(log.contains(&format!(
+            "Using the client's root {:?}",
+            dir.to_str().unwrap()
+        )));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn framed(message: &Value) -> String {
+    let body = message.to_string();
+    format!("Content-Length: {}\r\n\r\n{}", body.len(), body)
 }
