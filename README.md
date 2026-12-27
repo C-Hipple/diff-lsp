@@ -85,6 +85,7 @@ Configure it with `initializationOptions` from your editor:
 Locations outside the project root (std lib, dependencies) and lines that are not shown in the diff (including removed lines) are returned as plain source locations.
 
 Call hierarchy items and workspace symbols always point at the source files, whatever this is set to.
+
 ## Removed lines
 
 Removed (`-`) lines aren't in the files your backends see, so by default hover, definition, type definition and references return nothing on them. To have them answered from the old version of the files:
